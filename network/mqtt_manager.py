@@ -1,0 +1,102 @@
+import paho.mqtt.client as mqtt
+import logging
+from typing import Callable, Dict, Any, Optional
+
+logger = logging.getLogger(__name__)
+
+class MQTTManager:
+    """Handles communication with the MQTT broker"""
+    
+    def __init__(self, broker_ip: str, broker_port: int, robots_config: Dict[str, Any]):
+        self.broker_ip = broker_ip
+        self.broker_port = broker_port
+        self.robots_config = robots_config
+        self.client = mqtt.Client()
+        
+        # Callbacks exposés pour découpler le réseau de la logique métier/UI
+        self.on_telemetry_received: Optional[Callable[[int, str, float], None]] = None
+        self.on_connection_change: Optional[Callable[[bool], None]] = None
+        
+        self.client.on_connect = self._on_connect
+        self.client.on_disconnect = self._on_disconnect
+        self.client.on_message = self._on_message
+
+    def start(self) -> None:
+        """Starts MQTT listening loop in a separated thread"""
+        try:
+            self.client.connect(self.broker_ip, self.broker_port)
+            self.client.loop_start()
+        except Exception as e:
+            logger.error(f"Failed to connect to MQTT {self.broker_ip}:{self.broker_port} - {e}")
+            if self.on_connection_change:
+                self.on_connection_change(False)
+
+    def stop(self) -> None:
+        """Properly stops comm."""
+        self.client.loop_stop()
+        self.client.disconnect()
+
+    def publish(self, topic: str, payload: Any) -> None:
+        """Publish an info on a given topic."""
+        self.client.publish(topic, str(payload))
+
+    def _on_connect(self, client, userdata, flags, rc) -> None:
+        success = (rc == 0)
+        if success:
+            logger.info("MQTT connection successfully established")
+            # Allows to initizalize the robot with the handshake 
+            self.client.subscribe("Swarm/Hello")
+            # Hardcoded for a 5 robots swarm
+            for i in range(1, 6):
+                self.client.subscribe(f"Nemo{i}/#")
+        else:
+            logger.error(f"MQTT connection error, code: {rc}")
+        
+        if self.on_connection_change:
+            self.on_connection_change(success)
+
+    def _on_disconnect(self, client, userdata, rc) -> None:
+        logger.warning("Disconnecting MQTT broker.")
+        if self.on_connection_change:
+            self.on_connection_change(False)
+
+    def _on_message(self, client, userdata, msg) -> None:
+        topic = msg.topic
+        try:
+            payload = msg.payload.decode('utf-8').strip()
+        except UnicodeDecodeError:
+            logger.warning(f"Can't decode payload from: {topic}")
+            return
+
+        # 1. Intercepting robot initialization
+        if topic == "Swarm/Hello":
+            self._handle_swarm_hello(payload)
+            return
+
+        # 2. Reading telemetry
+        try:
+            parts = topic.split("/")
+            if len(parts) == 2 and parts[0].startswith("Nemo"):
+                robot_id = int(parts[0][-1])
+                param_name = parts[1]
+                value = float(payload)
+                
+                # Propagation witht the external callback if defined
+                if self.on_telemetry_received:
+                    self.on_telemetry_received(robot_id, param_name, value)
+        except ValueError:
+            logger.debug(f"Payload ignored (non-float) -> Topic: {topic}, Payload: {payload}")
+        except Exception as e:
+            logger.error(f"Unexpected error from {topic} : {e}")
+
+    def _handle_swarm_hello(self, mac_address: str) -> None:
+        """Answers a robot that responds to the handshake by giving its calibration and ID."""
+        if mac_address in self.robots_config:
+            robot_info = self.robots_config[mac_address]
+            r_id = robot_info["id"]
+            cal = robot_info["calib"]
+            init_string = f"{r_id},{cal[0]},{cal[1]},{cal[2]},{cal[3]}"
+            self.publish(f"Init/{mac_address}", init_string)
+            logger.info(f"Robot {mac_address} initialized as {r_id} with calibration {cal}")
+        else:
+            logger.warning(f"Unknown robot connection attempt (MAC: {mac_address})")

@@ -1,0 +1,48 @@
+from dataclasses import dataclass
+from enum import IntEnum
+
+class ControlState(IntEnum):
+    ##No need to remember what each number means, just use the name of the state (ie ControlState.ORIENTATION.value will return 1)
+    DIRECTION = 0
+    ORIENTATION = 1
+    POSITION = 2
+    STOP = 3
+
+@dataclass
+class RobotState:
+    robot_id: int
+    
+    M1: float = 0.0
+    M2: float = 0.0
+    M3: float = 0.0
+    measured_orientation: float = 0.0
+    computed_direction: float = 0.0
+    x_pos: float = -1.0
+    y_pos: float = -1.0
+    
+    Kp1: float = 0.0
+    Kd1: float = 0.0
+    Ki1: float = 0.0
+    Kp2: float = 0.0
+    Kd2: float = 0.0
+    Ki2: float = 0.0
+    Kp3: float = 0.0
+    Kd3: float = 0.0
+    
+    state: ControlState = ControlState.STOP
+    desired_direction: float = 0.0
+    desired_rotation: float = 0.0
+    desired_orientation: float = 0.0
+    desired_x_pos: float = -1.0
+    desired_y_pos: float = -1.0
+    level: float = 0.0
+
+    def update_parameter(self, param_name: str, value: float) -> None:
+        """
+        Updates the parameters of the robot with a safeguard
+        """
+        if hasattr(self, param_name):
+            if param_name == "state":
+                setattr(self, param_name, ControlState(int(value)))
+            else:
+                setattr(self, param_name, value)
