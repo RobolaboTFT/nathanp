@@ -1,4 +1,5 @@
 import tkinter as tk
+from tkinter import ttk  # Import ttk for the Notebook (tabs)
 import platform
 import queue
 from PIL import Image, ImageTk
@@ -23,7 +24,7 @@ class DashboardUI:
             self.root.tk.call('tk', 'scaling', 2.0)
         
         self.selected_robot_id = tk.IntVar(value=1)
-        self.selected_shape_id = tk.IntVar(value=1)
+        self.dragged_shape_id = None  # Replaces selected_shape_id for drag-and-drop
         self.pic_on = False
         self.photo = None  
         self.connected = False
@@ -40,6 +41,11 @@ class DashboardUI:
         self.on_connect_request: Optional[Callable[[str, int], None]] = None
         self.on_picture_toggle: Optional[Callable[[bool], None]] = None
         self.on_window_close: Optional[Callable[[], None]] = None
+
+        # --- Hungarian shape assignment ---
+        self.on_optimized_shape_request: Optional[Callable[[list], None]] = None
+        self.hungarian_targets: list[Tuple[float, float]] = []
+        self.hungarian_ui_elements: list[int] = []       
         
         self._build_ui()
         self._start_refresh_loop()
@@ -49,33 +55,48 @@ class DashboardUI:
     # ==========================================
     
     def _build_ui(self):
-        """Construit l'ensemble de la grille principale."""
-        self.root.grid_rowconfigure(0, weight=1)
-        self.root.grid_rowconfigure(1, weight=1)
-        self.root.grid_columnconfigure(0, weight=1)
-        self.root.grid_columnconfigure(1, weight=1)
+        """Builds the entire main grid along with the tab system."""
+        # Tab system creation
+        self.notebook = ttk.Notebook(self.root)
+        self.notebook.pack(expand=True, fill='both')
 
-        self.frame_robot = tk.LabelFrame(self.root, text="Robot Nemo 1", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
+        # --- TAB 1: Main Dashboard ---
+        self.tab_main = tk.Frame(self.notebook)
+        self.notebook.add(self.tab_main, text="Main Dashboard")
+
+        self.tab_main.grid_rowconfigure(0, weight=1)
+        self.tab_main.grid_rowconfigure(1, weight=1)
+        self.tab_main.grid_columnconfigure(0, weight=1)
+        self.tab_main.grid_columnconfigure(1, weight=1)
+
+        self.frame_robot = tk.LabelFrame(self.tab_main, text="Robot Nemo 1", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
         self.frame_robot.grid(row=0, column=0, sticky="nw", padx=20, pady=10)
         
-        self.frame_comm = tk.LabelFrame(self.root, text="Swarm", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
+        self.frame_comm = tk.LabelFrame(self.tab_main, text="Swarm", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
         self.frame_comm.grid(row=1, column=0, sticky="sw", padx=20, pady=10)
         
-        self.frame_vis = tk.LabelFrame(self.root, text="Visualisation", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
+        self.frame_vis = tk.LabelFrame(self.tab_main, text="Visualisation", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
         self.frame_vis.grid(row=0, column=1, rowspan=2, sticky="w", padx=0, pady=10)
 
         self._build_comm_panel()
         self._build_robot_control_panel()
         self._build_visualization_panel()
 
+        # --- TAB 2: Extra Panels ---
+        self.tab_extra = tk.Frame(self.notebook)
+        self.notebook.add(self.tab_extra, text="Extra Panels")
+        
+        # Build panels in extra tab
+        self._build_extra_panels()
+
         self.root.protocol("WM_DELETE_WINDOW", self._handle_close)
 
     def _build_comm_panel(self):
-        """Construit la zone de connexion MQTT et de contrôle de l'essaim."""
+        """Builds the MQTT connection area and robot selection."""
+        # MQTT Panel
         frame_mqtt = tk.LabelFrame(self.frame_comm, text="MQTT communication", font=("Helvetica", 13, "bold"))
         frame_mqtt.pack(side=tk.LEFT, padx=10, pady=10)
         
-        # MQTT Connect panel
         self.val_ip = tk.StringVar(value="localhost")
         self.val_port = tk.StringVar(value="1883")
         tk.Label(frame_mqtt, text="IP adress:").pack(side=tk.TOP)
@@ -88,32 +109,79 @@ class DashboardUI:
         self.indicator_conn = self.canvas_connected.create_oval(2, 2, 18, 18, fill="red")
         self.canvas_connected.pack(side=tk.LEFT, padx=5)
 
-        # Swarm Shape
-        frame_swarm = tk.LabelFrame(self.frame_comm, text="Shape", font=("Calibri", 13, "bold"))
-        frame_swarm.pack(side=tk.LEFT, padx=5)
+        # Robot Selector
+        frame_sel = tk.LabelFrame(self.frame_comm, text="Robot Selection", font=("Helvetica", 13, "bold"))
+        frame_sel.pack(side=tk.LEFT, padx=20, pady=10, fill=tk.Y)
         
-        self.canvas_shape = tk.Canvas(frame_swarm, width=240, height=160, background='LightSkyBlue1', cursor="tcross")
+        # Internal container to center radio buttons
+        inner_sel = tk.Frame(frame_sel)
+        inner_sel.pack(expand=True)
+        
+        for i in range(1, 6):
+            tk.Radiobutton(inner_sel, text=f"Nemo{i}", variable=self.selected_robot_id, value=i, command=self._on_robot_switch).pack(side=tk.LEFT, padx=10, pady=5)
+
+    def _build_extra_panels(self):
+        """Builds the Shape panel inside the Extra Panels tab."""
+        # Swarm Shape
+        frame_swarm = tk.LabelFrame(self.tab_extra, text="Shape (Drag & Drop)", font=("Calibri", 13, "bold"))
+        frame_swarm.pack(side=tk.LEFT, anchor="nw", padx=20, pady=20)
+        
+        # Same dimensiosn as main canvas
+        self.canvas_shape = tk.Canvas(frame_swarm, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1', cursor="hand2")
         self.canvas_shape.pack(side=tk.TOP)
-        self.canvas_shape.bind("<Button-1>", self._on_shape_canvas_click)
+        
+        # Drag & Drop bindings
+        self.canvas_shape.bind("<ButtonPress-1>", self._on_shape_press)
+        self.canvas_shape.bind("<B1-Motion>", self._on_shape_drag)
+        self.canvas_shape.bind("<ButtonRelease-1>", self._on_shape_release)
         
         self.shapes_ui = {}
         colors = ["yellow", "tan2", "red", "blue", "gray35"]
+        r = 12 # Radius
         
         for i in range(1, 6):
-            x_offset = 30 + (i - 1) * 45
-            y_offset = 80
-            self.shapes_ui[i] = self.canvas_shape.create_oval(
-                x_offset - 5, y_offset - 5, 
-                x_offset + 5, y_offset + 5, 
+            # Initial positioning
+            x_offset = 45 + (i - 1) * 67
+            y_offset = 120
+            
+            # Adaptive text color for readability
+            text_color = "white" if colors[i-1] in ["blue", "gray35", "red"] else "black"
+
+            # Circle creation (oval)
+            oval_id = self.canvas_shape.create_oval(
+                x_offset - r, y_offset - r, 
+                x_offset + r, y_offset + r, 
                 fill=colors[i-1], outline="black"
             )
+            # Number creation
+            text_id = self.canvas_shape.create_text(
+                x_offset, y_offset, 
+                text=str(i), font=("Helvetica", 10, "bold"), fill=text_color
+            )
+            
+            # Store IDs
+            self.shapes_ui[i] = {"oval": oval_id, "text": text_id}
 
-        tk.Button(frame_swarm, text="Send Shape", command=self._send_swarm_shape).pack(side=tk.TOP, pady=5)
+        tk.Button(frame_swarm, text="Send Shape", command=self._send_swarm_shape).pack(side=tk.TOP, pady=10)
+
+        # Shape Hungarian Panel
+        frame_hungarian = tk.LabelFrame(self.tab_extra, text="Shape - Hungarian", font=("Calibri", 13, "bold"))
+        frame_hungarian.pack(side=tk.LEFT, anchor="nw", padx=20, pady=20)
         
-        frame_shape_select = tk.Frame(frame_swarm)
-        frame_shape_select.pack(side=tk.TOP)
-        for i in range(1, 6):
-            tk.Radiobutton(frame_shape_select, text=f"Nemo{i}", variable=self.selected_shape_id, value=i).pack(side=tk.LEFT)
+        self.canvas_hungarian = tk.Canvas(frame_hungarian, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1', cursor="tcross")
+        self.canvas_hungarian.pack(side=tk.TOP)
+        
+        # Bind left click to add targets and right click to move whole formation
+        self.canvas_hungarian.bind("<Button-1>", self._on_hungarian_click)
+        self.canvas_hungarian.bind("<Button-3>", self._on_hungarian_right_click)
+        self.canvas_hungarian.bind("<Button-2>", self._on_hungarian_right_click)
+        
+        # Buttons container for Clear and Send
+        frame_h_btns = tk.Frame(frame_hungarian)
+        frame_h_btns.pack(side=tk.TOP, pady=10)
+        
+        tk.Button(frame_h_btns, text="Clear Targets", command=self._clear_hungarian_targets).pack(side=tk.LEFT, padx=5)
+        tk.Button(frame_h_btns, text="Send Optimized Shape", command=self._send_hungarian_shape).pack(side=tk.LEFT, padx=5)
 
     def _build_robot_control_panel(self):
         frame_ctrl = tk.LabelFrame(self.frame_robot, text="Robot Control", font=("Helvetica", 13, "bold"))
@@ -196,7 +264,7 @@ class DashboardUI:
         self.lbl_pos.pack()
 
     def _build_pid_row(self, parent: tk.Widget, title: str, params: list):
-        """Génère une ligne de réglage PID."""
+        """Generates a PID settings row."""
         tk.Label(parent, text=title, font=("Helvetica", 10, "bold")).pack(side=tk.TOP, pady=(10, 0))
         row = tk.Frame(parent)
         row.pack(side=tk.TOP)
@@ -208,24 +276,23 @@ class DashboardUI:
         tk.Button(row, text="OK", command=lambda p=params: self._send_pids(p)).pack(side=tk.LEFT, padx=5)
 
     def _build_visualization_panel(self):
-        """Construit la zone d'affichage vidéo et de ciblage."""
+        """Builds the video display and targeting area."""
         # Video canvas
         self.canvas_video = tk.Canvas(self.frame_vis, width=self.CANVAS_W, height=self.CANVAS_H, bg="black")
         self.canvas_video.pack(pady=5)
         self.img_id = self.canvas_video.create_image(self.CANVAS_W//2, self.CANVAS_H//2, anchor=tk.CENTER)
-        tk.Button(self.frame_vis, text="Save Picture", command=self._toggle_picture).pack()
+        frame_pic = tk.Frame(self.frame_vis)
+        frame_pic.pack()
+        tk.Button(frame_pic, text="Save Picture", command=self._toggle_picture).pack(side=tk.LEFT)
+        self.canvas_pic = tk.Canvas(frame_pic, width=20, height=20)
+        self.indicator_pic = self.canvas_pic.create_oval(2, 2, 18, 18, fill="red")
+        self.canvas_pic.pack(side=tk.LEFT, padx=5)
 
         # Canvas Targeting
         self.canvas_target = tk.Canvas(self.frame_vis, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1', cursor="tcross")
         self.canvas_target.pack(pady=5)
         self.canvas_target.bind("<Button-1>", self._on_target_canvas_click)
         self.target_ui = self.canvas_target.create_oval(0, 0, 0, 0, outline="red", width=2)
-        
-        # Robot Selector
-        frame_sel = tk.Frame(self.frame_vis)
-        frame_sel.pack(pady=5)
-        for i in range(1, 6):
-            tk.Radiobutton(frame_sel, text=f"Nemo{i}", variable=self.selected_robot_id, value=i, command=self._on_robot_switch).pack(side=tk.LEFT, padx=10)
 
     # ==========================================
     # PRIVATE METHODS (inputs) 
@@ -266,7 +333,6 @@ class DashboardUI:
             self._on_orientation_change(val)
 
     def _on_cap_change(self):
-        """Envoie la commande 'desired_orientation' à partir du Spinbox numérique."""
         r_id = self.selected_robot_id.get()
         if self.on_command:
             try:
@@ -316,29 +382,122 @@ class DashboardUI:
             self.on_command(r_id, "desired_y_pos", float(y))
             self.on_command(r_id, "state", float(ControlState.POSITION.value))
 
-    def _on_shape_canvas_click(self, event):
-        s_id = self.selected_shape_id.get()
-        r = 5
-        self.canvas_shape.coords(self.shapes_ui[s_id], event.x - r, event.y - r, event.x + r, event.y + r)
+    # --- NEW DRAG & DROP FUNCTIONS FOR THE SHAPE PANEL ---
+    def _on_shape_press(self, event):
+        """Detects if a shape robot was clicked."""
+        self.dragged_shape_id = None
+        # Check if click coordinates are inside one of the ovals
+        for r_id, items in self.shapes_ui.items():
+            coords = self.canvas_shape.coords(items["oval"])
+            if coords:
+                x1, y1, x2, y2 = coords
+                if x1 <= event.x <= x2 and y1 <= event.y <= y2:
+                    self.dragged_shape_id = r_id
+                    break
+
+    def _on_shape_drag(self, event):
+        """Moves the grabbed robot following the mouse."""
+        if self.dragged_shape_id is not None:
+            r = 12
+            # Keep the circle inside the canvas (360x240)
+            x = max(r, min(self.CANVAS_W - r, event.x))
+            y = max(r, min(self.CANVAS_H - r, event.y))
+            
+            # Oval movement
+            self.canvas_shape.coords(
+                self.shapes_ui[self.dragged_shape_id]["oval"], 
+                x - r, y - r, 
+                x + r, y + r
+            )
+            # Text movement (centered)
+            self.canvas_shape.coords(
+                self.shapes_ui[self.dragged_shape_id]["text"], 
+                x, y
+            )
+
+    def _on_shape_release(self, event):
+        """Releases the robot."""
+        self.dragged_shape_id = None
+    # ----------------------------------------------------------------
 
     def _send_swarm_shape(self):
         if not self.on_command: return
         for i in range(1, 6):
-            coords = self.canvas_shape.coords(self.shapes_ui[i])
+            coords = self.canvas_shape.coords(self.shapes_ui[i]["oval"])
             if coords:
-                # Mise à l'échelle (240x160 -> 480x320)
-                cx = (coords[0] + coords[2]) / 2.0 * 2.0
-                cy = (coords[1] + coords[3]) / 2.0 * 2.0
+                
+                cx = ((coords[0] + coords[2]) / 2.0) 
+                cy = ((coords[1] + coords[3]) / 2.0) 
+                
                 self.on_command(i, "desired_x_pos", float(cx))
                 self.on_command(i, "desired_y_pos", float(cy))
                 self.on_command(i, "state", float(ControlState.POSITION.value))
 
+    def _on_hungarian_click(self, event):
+        """Adds a generic target point on the Hungarian canvas (maximum 5)."""
+        if len(self.hungarian_targets) < 5:
+            x, y = event.x, event.y
+            self.hungarian_targets.append((x, y))
+            
+            # Draw a black cross to mark the target
+            r = 6
+            l1 = self.canvas_hungarian.create_line(x - r, y - r, x + r, y + r, fill="black", width=2)
+            l2 = self.canvas_hungarian.create_line(x - r, y + r, x + r, y - r, fill="black", width=2)
+            self.hungarian_ui_elements.extend([l1, l2])
+
+    def _on_hungarian_right_click(self, event):
+        """Translates the entire formation to a new center and sends it automatically."""
+        if len(self.hungarian_targets) != 5:
+            print("Warning: Please place exactly 5 targets before attempting a translation.")
+            return
+
+        # 1. Calculate the current barycenter (center) of the formation
+        center_x = sum(t[0] for t in self.hungarian_targets) / 5.0
+        center_y = sum(t[1] for t in self.hungarian_targets) / 5.0
+
+        # 2. Calculate the offset between the right-click and the old center
+        dx = event.x - center_x
+        dy = event.y - center_y
+
+        # 3. Apply the offset to all targets
+        self.hungarian_targets = [(x + dx, y + dy) for x, y in self.hungarian_targets]
+
+        # 4. Visually update the crosses on the canvas
+        r = 6
+        for i, (x, y) in enumerate(self.hungarian_targets):
+            # Each target has 2 lines, stored sequentially in the list
+            l1 = self.hungarian_ui_elements[i * 2]
+            l2 = self.hungarian_ui_elements[i * 2 + 1]
+            self.canvas_hungarian.coords(l1, x - r, y - r, x + r, y + r)
+            self.canvas_hungarian.coords(l2, x - r, y + r, x + r, y - r)
+
+        # 5. Automatically send the updated shape to the robots
+        self._send_hungarian_shape()
+
+    def _clear_hungarian_targets(self):
+        """Clears all placed targets from the canvas and memory."""
+        self.hungarian_targets.clear()
+        for item in self.hungarian_ui_elements:
+            self.canvas_hungarian.delete(item)
+        self.hungarian_ui_elements.clear()
+
+    def _send_hungarian_shape(self):
+        """Scales the coordinates and sends them to the orchestrator."""
+        if len(self.hungarian_targets) != 5:
+            print("Warning: You must place exactly 5 targets before sending.")
+            return
+            
+        if not self.on_optimized_shape_request:
+            return
+            
+        # Send the list of 5 (x, y) tuples to main.py
+        self.on_optimized_shape_request(self.hungarian_targets)
+
     def _on_robot_switch(self):
-        """Met à jour le titre du panneau lors du changement de robot."""
+        """Updates the panel title when changing the robot."""
         r_id = self.selected_robot_id.get()
         self.frame_robot.config(text=f"Robot Nemo {r_id}")
         
-        # Optional : update states with current values
         if r_id in self.swarm_states:
             state = self.swarm_states[r_id]
             if hasattr(state, 'level'):
@@ -348,11 +507,12 @@ class DashboardUI:
 
     def _toggle_picture(self):
         self.pic_on = not self.pic_on
+        color = "green" if self.pic_on else "red"
+        self.canvas_pic.itemconfig(self.indicator_pic, fill=color)
         if self.on_picture_toggle:
             self.on_picture_toggle(self.pic_on)
 
     def _handle_close(self):
-        """Notifies orchestrator when closing"""
         if self.on_window_close:
             self.on_window_close()
         self.root.destroy()
@@ -362,21 +522,17 @@ class DashboardUI:
     # ==========================================
 
     def set_connection_status(self, is_connected: bool):
-        """Update visiual indicator for MQTT connection"""
         self.connected = is_connected
         color = "green" if is_connected else "red"
         self.canvas_connected.itemconfig(self.indicator_conn, fill=color)
 
     def update_video_frame(self, rgb_frame: np.ndarray):
-        """Receive Numpy array RGB image"""
         try:
             self.video_queue.put_nowait(rgb_frame)
         except queue.Full:
             pass
 
     def _start_refresh_loop(self):
-        """Main refresh loop for UI only"""
-        # Update video frame
         try:
             while True:
                 rgb_frame = self.video_queue.get_nowait()
@@ -386,7 +542,6 @@ class DashboardUI:
         except queue.Empty:
             pass
             
-        # Update texts
         r_id = self.selected_robot_id.get()
         if r_id in self.swarm_states:
             state = self.swarm_states[r_id]

@@ -1,9 +1,13 @@
 import json
+import os
 import logging
 import tkinter as tk
 import cv2
 import time
 import sys
+import math                  
+import numpy as np           
+from scipy.optimize import linear_sum_assignment  
 from typing import Dict, Any
 from core.robot import RobotState, ControlState
 from network.mqtt_manager import MQTTManager
@@ -54,7 +58,7 @@ class SwarmOrchestrator:
             return {"network": {"broker_ip": "192.168.0.100", "broker_port": 1883}, "robots": {}}
 
     def _wire_events(self):
-        """Connecte les sorties de chaque module aux entrées des autres."""
+        """Wires all the callbacks from different subsystems"""
         
         # Network > UI
         self.mqtt.on_telemetry_received = self._handle_telemetry
@@ -65,6 +69,7 @@ class SwarmOrchestrator:
         self.ui.on_connect_request = self._handle_connect_request
         self.ui.on_picture_toggle = self._handle_picture_toggle
         self.ui.on_window_close = self.shutdown
+        self.ui.on_optimized_shape_request = self._handle_optimized_shape_request
         
         # Vision > Network & UI
         self.vision.on_robot_detected = self._handle_robot_detected
@@ -106,14 +111,63 @@ class SwarmOrchestrator:
         Send it to the UI and optionally save it."""
         self.ui.update_video_frame(rgb_frame)
         if self.is_recording_pictures:
-            # MAKE SURE THIS DIRECTORY EXISTS
             bgr_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
             filename = f"Pic/img_{int(time.time() * 1000)}.png"
             cv2.imwrite(filename, bgr_frame)
 
+    def _handle_optimized_shape_request(self, targets: list):
+        """
+        Calculates the optimal assignment of robots to targets to minimize total distance 
+        (Hungarian Algorithm), then sends the positioning commands.
+        """
+        robot_ids = list(self.swarm_states.keys())
+        n = len(robot_ids)
+        
+        # Ensure we have the same number of targets and robots
+        if len(targets) != n:
+            logger.error(f"Target count ({len(targets)}) does not match robot count ({n}).")
+            return
+            
+        # 1. Build the cost matrix (n x n)
+        cost_matrix = np.zeros((n, n))
+        
+        for i, r_id in enumerate(robot_ids):
+            robot = self.swarm_states[r_id]
+            # Use current position; fallback to (0,0) if the robot hasn't reported its position yet
+            rx = robot.x_pos if robot.x_pos != -1.0 else 0.0
+            ry = robot.y_pos if robot.y_pos != -1.0 else 0.0
+            
+            for j, (tx, ty) in enumerate(targets):
+                # Calculate Euclidean distance between robot i and target j
+                dist = math.hypot(rx - tx, ry - ty)
+                cost_matrix[i, j] = dist
+                
+        # 2. Solve the assignment problem using the Hungarian algorithm
+        row_ind, col_ind = linear_sum_assignment(cost_matrix)
+        
+        # 3. Apply and broadcast the commands
+        logger.info("Sending optimized formation (Hungarian Algorithm):")
+        for i, j in zip(row_ind, col_ind):
+            r_id = robot_ids[i]
+            target_x, target_y = targets[j]
+            
+            logger.info(f" -> Robot Nemo {r_id} assigned to target {j+1} ({target_x:.1f}, {target_y:.1f})")
+            
+            # Update Python model in memory
+            self.swarm_states[r_id].update_parameter("desired_x_pos", target_x)
+            self.swarm_states[r_id].update_parameter("desired_y_pos", target_y)
+            self.swarm_states[r_id].update_parameter("state", float(ControlState.POSITION.value))
+            
+            # Send commands to the actual robot via MQTT
+            self.mqtt.publish(f"Nemo{r_id}/desired_x_pos", target_x)
+            self.mqtt.publish(f"Nemo{r_id}/desired_y_pos", target_y)
+            self.mqtt.publish(f"Nemo{r_id}/state", float(ControlState.POSITION.value))
+
     def _handle_picture_toggle(self, is_recording: bool):
         """Activate or deactivate the picture recording mode."""
         self.is_recording_pictures = is_recording
+        if is_recording:
+            os.makedirs("Pic", exist_ok=True)
         logger.info(f"Enregistrement d'images: {'ON' if is_recording else 'OFF'}")
 
     # ==========================================
