@@ -1,0 +1,595 @@
+// MQTT_Async_Nemo_Protected
+// Based on Aetherius/MQTT_Async_Nemo_Ryad_3_copy_20260921132448 + ESC protections:
+//  - slew-rate limit, reversal guard (ramp to neutral + pause), deadband, amplitude limit
+//  - correct angle wrapping in states 0, 1 and 2
+//  - anti-windup on all integrals, filtered derivative without kick after resetval()
+//  - speedadjust clamped to [0, level] in state 2
+//  - state 2: outer position loop recomputed only when a new (x, y) camera position arrives,
+//    with dt = time between positions; robot stops translating if positions stop (> 1 s)
+//  - outlier rejection on camera positions (impossible jumps ignored, re-lock after 5 in a row)
+//    tune with <name>/max_speed (camera px/s, default 150); counter published on <name>/pos_rejected
+// New MQTT topics: <name>/max_cmd (0..90, default 70), <name>/slew_rate (units/s, default 200)
+
+#include <WiFi.h>
+#include <AsyncMqttClient.h>
+#include <Ticker.h>
+#include <ESP32Servo.h>
+#include <ArduinoOTA.h>
+
+#include <Wire.h>
+#include <LSM303.h>
+
+const char* ssid = "robolaboros";
+const char* password = "robolaboros";
+const char* mqtt_server = "192.168.0.235";
+const int mqttPort = 1883;
+
+// DEFAULT IDENTITY: Will be overwritten by the Dashboard on boot
+String robotName = "Unassigned"; 
+
+Servo Moteur1;
+Servo Moteur2;
+Servo Moteur3;
+
+LSM303 compass;
+
+float pi = 3.141592;
+
+// DEFAULT CALIBRATION: Will be overwritten by the Dashboard on boot
+float x_offset = 0, y_offset = 0;
+float x_scale = 1, y_scale = 1;
+
+// AUTO-CALIBRATION (state 4): robot spins in place and records raw min/max
+unsigned long CALIB_DURATION_MS = 20000;   // overridable via <name>/calib_duration (seconds)
+float CALIB_SPIN = 20;                      // PWM offset from neutral 90, overridable via <name>/calib_spin
+const unsigned long CALIB_SETTLE_MS = 1500; // ignore samples while spinning up
+const float CALIB_MIN_SPAN = 500;
+unsigned long calib_start = 0;
+float mx_min, mx_max, my_min, my_max;
+float calib_progress = 0;
+
+float data = 0;
+float Kp1 = 0, Kp2 = 0, Kp3 = 0;
+float Ki1 = 0, Ki2 = 0;
+float Kd1 = 0, Kd2 = 0, Kd3 = 0;
+
+float x_pos = 0, y_pos = 0;
+int state = 3;
+
+float desired_direction = 0, desired_rotation = 0, desired_orientation = 0;
+float desired_x_pos = 0, desired_y_pos = 0;
+
+float level = 0;
+float measured_orientation = 0;
+float M1 = 90, M2 = 90, M3 = 90;
+float F1 = 0, F2 = 0, F3 = 0;
+
+unsigned long realtime = 0; 
+float dt = 0;
+float prex = -1, prey = -1;
+float dir_theta = 0;
+float headingerror = 0, integral = 0, previouserror = 0;
+float computed_direction = 0, dir_error = 0;
+float poserrorx = 0, poserrory = 0, previous_position_error = 0;
+float distance = 0, speedadjust = 0, integral2 = 0, prev_dir_error = 0;
+
+static unsigned long lastPub = 0;
+volatile unsigned long last_mqtt_rx = 0; // written from the MQTT task, read in loop()
+
+AsyncMqttClient mqttClient;
+Ticker wifiReconnectTimer;
+Ticker mqttReconnectTimer;
+
+// =====================================================================
+// ESC PROTECTION
+// Every motor command goes through protectCommand() before reaching the ESC:
+//   1. amplitude limit   : |command - neutral| <= MAX_CMD
+//   2. deadband          : tiny commands around neutral -> neutral (no buzzing / micro-reversals)
+//   3. reversal guard    : to change direction the motor must ramp down to neutral
+//                          and stay there REVERSE_PAUSE_MS before spinning the other way
+//   4. slew-rate limit   : command changes by at most SLEW_RATE units per second
+// MAX_CMD and SLEW_RATE can be tuned live from the dashboard (<name>/max_cmd, <name>/slew_rate).
+// =====================================================================
+const float NEUTRAL = 90;                    // servo-angle neutral (1500 us)
+float MAX_CMD = 70;                          // max offset from neutral (0..90)      -> <name>/max_cmd
+float SLEW_RATE = 200;                       // max change, command units per second -> <name>/slew_rate
+const float DEADBAND = 3;                    // |offset| below this is treated as neutral
+const unsigned long REVERSE_PAUSE_MS = 200;  // dwell time at neutral before reversing
+
+// PID safety
+const float I_TERM_MAX_FORCE = 0.5;   // max integral contribution in states 0/2 (force units, translation term is ~1.15)
+const float I_TERM_MAX_CMD   = 30;    // max integral contribution in state 1 (command units)
+const float D_FILTER         = 0.2;   // low-pass on the derivative (0..1, smaller = smoother)
+
+struct EscChannel {
+  float out = NEUTRAL;            // command actually sent to the ESC
+  int lastDir = 0;                // last non-neutral direction (+1 / -1)
+  unsigned long neutralSince = 0; // when the output last reached neutral
+};
+EscChannel esc[3];
+
+volatile bool pid_fresh = true;   // true right after resetval(): skip derivative on first step (no derivative kick)
+float d_heading_filt = 0;
+
+// =====================================================================
+// POSITION LOOP (state 2) - runs only when a new camera position arrives
+// The dashboard publishes <name>/x_pos then <name>/y_pos for each YOLO detection.
+// A complete (x, y) pair = one new sample. The outer loop (direction + speed) is
+// computed on that sample with dt = time between two samples; the inner heading
+// loop keeps running every 10 ms with the last dir_theta / speedadjust.
+// =====================================================================
+const unsigned long POS_TIMEOUT_MS = 1000; // no new position for this long -> stop translating
+const float MIN_MOVE = 2.0;                // min displacement (camera px) to recompute the heading of travel
+                                           // (below this, atan2 of camera noise gives a random direction)
+portMUX_TYPE posMux = portMUX_INITIALIZER_UNLOCKED;
+float pending_x = 0, pending_y = 0;        // written by the MQTT task
+volatile bool got_x = false;
+volatile bool new_pos = false;             // a complete (x, y) pair is waiting for loop()
+unsigned long last_pos_ms = 0;             // time of the last position used by the outer loop
+
+// Outlier rejection (YOLO false positive at the other end of the pool for a frame or two):
+// a new position is rejected if it implies a jump larger than JUMP_MARGIN + MAX_SPEED * dt
+// from the last accepted position. After RELOCK_COUNT rejections in a row we assume the robot
+// really is there (picked up and moved, tracking lost and re-acquired) and re-lock on it.
+float MAX_SPEED = 150;                     // max plausible robot speed, camera px/s -> <name>/max_speed
+const float JUMP_MARGIN = 15;              // tolerance for detection noise, camera px
+const int RELOCK_COUNT = 5;                // consecutive rejections before accepting the new position
+int rejected_in_a_row = 0;
+unsigned long total_rejected = 0;          // published on <name>/pos_rejected for diagnosis
+bool have_accepted_pos = false;
+unsigned long accepted_ms = 0;
+bool pos_fresh = true;                     // first outer step after resetval(): no derivative
+bool outer_ready = false;                  // false until the outer loop has produced a dir_theta
+
+// Wrap an angle in degrees to [-180, 180)
+float wrap180(float a) {
+  a = fmod(a + 180.0f, 360.0f);
+  if (a < 0) a += 360.0f;
+  return a - 180.0f;
+}
+
+// Wrap an angle in radians to [-PI, PI)
+float wrapPi(float a) {
+  a = fmod(a + PI, 2 * PI);
+  if (a < 0) a += 2 * PI;
+  return a - PI;
+}
+
+// Anti-windup: bound the integral so that |Ki * integral| <= maxTerm
+float clampIntegral(float integ, float Ki, float maxTerm) {
+  if (Ki == 0) return 0;
+  float lim = maxTerm / fabs(Ki);
+  return constrain(integ, -lim, lim);
+}
+
+int sign3(float v, float eps) { return (v > eps) - (v < -eps); }
+
+float protectCommand(EscChannel &ch, float target, float dt_s) {
+  unsigned long now = millis();
+  float cur = ch.out - NEUTRAL;
+  int curDir = sign3(cur, 0.5);
+
+  // 1. amplitude limit
+  float off = constrain(target - NEUTRAL, -MAX_CMD, MAX_CMD);
+  // 2. deadband
+  if (fabs(off) < DEADBAND) off = 0;
+  int wantDir = sign3(off, 0);
+
+  // 3. reversal guard
+  if (wantDir != 0 && curDir != 0 && wantDir != curDir) {
+    off = 0;                                   // still spinning the other way: ramp down first
+  } else if (wantDir != 0 && curDir == 0 && ch.lastDir != 0 && wantDir != ch.lastDir
+             && now - ch.neutralSince < REVERSE_PAUSE_MS) {
+    off = 0;                                   // at neutral but not long enough: wait
+  }
+
+  // 4. slew-rate limit
+  float maxStep = SLEW_RATE * dt_s;
+  float next = cur + constrain(off - cur, -maxStep, maxStep);
+
+  int nextDir = sign3(next, 0.5);
+  if (nextDir == 0 && curDir != 0) ch.neutralSince = now;
+  if (nextDir != 0) ch.lastDir = nextDir;
+  if (nextDir == 0) next = 0;
+
+  ch.out = NEUTRAL + next;
+  return ch.out;
+}
+
+void resetval() {
+  integral = 0;
+  integral2 = 0;
+  previouserror = 0;
+  prev_dir_error = 0;
+  pid_fresh = true;
+  pos_fresh = true;
+  outer_ready = false;   // wait for the next camera position before translating again
+}
+
+// Filtered derivative of the heading error (deg/s), zero on the first step after a reset
+float headingDerivative(float err, float dt_s) {
+  if (pid_fresh) { d_heading_filt = 0; return 0; }
+  float d = wrap180(err - previouserror) / dt_s;
+  d_heading_filt += D_FILTER * (d - d_heading_filt);
+  return d_heading_filt;
+}
+
+// Take the latest complete (x, y) pair from the MQTT task, if any.
+// Returns true when a new position has been copied into x_pos / y_pos.
+bool takeNewPosition() {
+  if (!new_pos) return false;
+  float nx, ny;
+  portENTER_CRITICAL(&posMux);
+  nx = pending_x; ny = pending_y; new_pos = false;
+  portEXIT_CRITICAL(&posMux);
+
+  unsigned long now = millis();
+  if (have_accepted_pos) {
+    float jump = sqrt((nx - x_pos) * (nx - x_pos) + (ny - y_pos) * (ny - y_pos));
+    float allowed = JUMP_MARGIN + MAX_SPEED * (now - accepted_ms) / 1000.0f;
+    if (jump > allowed) {
+      rejected_in_a_row++;
+      total_rejected++;
+      if (rejected_in_a_row < RELOCK_COUNT) return false;   // outlier: ignore it
+      // Same "outlier" several times in a row: the robot really is there -> re-lock
+      Serial.println("Position re-lock after " + String(rejected_in_a_row) + " rejected samples");
+      prex = -1;               // forget the direction-of-travel anchor
+      outer_ready = false;     // restart the outer loop cleanly (no derivative on the jump)
+      pos_fresh = true;
+      integral2 = 0;
+    }
+  }
+  rejected_in_a_row = 0;
+  have_accepted_pos = true;
+  accepted_ms = now;
+  x_pos = nx; y_pos = ny;
+  return true;
+}
+
+// Outer position loop (state 2): called once per new camera position.
+// Computes dir_theta (direction to push) and speedadjust (0..level), held by the inner loop.
+void updatePositionLoop() {
+  unsigned long now = millis();
+  bool first = pos_fresh || !outer_ready;            // no derivative on the first sample
+  float dt_pos = (now - last_pos_ms) / 1000.0f;
+  dt_pos = constrain(dt_pos, 0.02f, 1.0f);           // camera period, bounded
+  last_pos_ms = now;
+
+  poserrorx = desired_x_pos - x_pos;
+  poserrory = desired_y_pos - y_pos;
+  float target_bearing = -atan2(poserrory, poserrorx);
+
+  // Direction of travel, measured between positions at least MIN_MOVE apart.
+  // prex/prey = anchor of that measurement (-1 = no anchor yet).
+  bool have_dir = false;
+  if (prex == -1) {
+    prex = x_pos; prey = y_pos;
+  } else {
+    float mx = x_pos - prex, my = y_pos - prey;
+    if (sqrt(mx * mx + my * my) >= MIN_MOVE) {
+      computed_direction = -atan2(my, mx);
+      prex = x_pos; prey = y_pos;
+      have_dir = true;
+    }
+  }
+
+  if (have_dir) {
+    dir_error = wrapPi(target_bearing - computed_direction);
+    integral2 = clampIntegral(integral2 + dir_error * dt_pos, Ki2, PI / 2);  // integral correction <= 90 deg
+    float d_dir = first ? 0 : wrapPi(dir_error - prev_dir_error) / dt_pos;
+    dir_theta = target_bearing + dir_error * Kp2 + integral2 * Ki2 + d_dir * Kd2;
+    prev_dir_error = dir_error;
+  } else if (first) {
+    dir_theta = target_bearing;   // not moving yet: head straight for the target
+  }                               // else: barely moved, keep previous dir_theta
+
+  distance = sqrt(poserrorx * poserrorx + poserrory * poserrory);
+  float d_dist = first ? 0 : (distance - previous_position_error) / dt_pos;
+  float s = d_dist * Kd3 + distance * Kp3;
+  speedadjust = (s < 1) ? level * s : level;
+  // A negative speedadjust used to flip every motor at once (full reversal) -> keep it in [0, level]
+  speedadjust = constrain(speedadjust, 0.0f, level);
+  previous_position_error = distance;
+
+  pos_fresh = false;
+  outer_ready = true;
+}
+
+void startCalibration() {
+  calib_start = millis();
+  calib_progress = 0;
+  mx_min = 32767; mx_max = -32768;
+  my_min = 32767; my_max = -32768;
+  Serial.println("Compass calibration started.");
+}
+
+void publishCalibResult(String result) {
+  mqttClient.publish((robotName + "/calib_result").c_str(), 1, false, result.c_str());
+  Serial.println("Calibration result: " + result);
+}
+
+void finishCalibration() {
+  state = 3;
+  M1 = 90; M2 = 90; M3 = 90;
+
+  float xs = mx_max - mx_min;
+  float ys = my_max - my_min;
+  if (xs < CALIB_MIN_SPAN || ys < CALIB_MIN_SPAN) {
+    publishCalibResult("FAIL,span too small (robot did not turn?)");
+    return;
+  }
+  if (xs / ys < 0.6 || xs / ys > 1.6) {
+    publishCalibResult("FAIL,x/y scale ratio out of range");
+    return;
+  }
+
+  x_offset = (mx_max + mx_min) / 2;
+  y_offset = (my_max + my_min) / 2;
+  x_scale = xs;
+  y_scale = ys;
+  calib_progress = 100;
+  publishCalibResult(String(x_offset, 0) + "," + String(y_offset, 0) + "," + String(x_scale, 0) + "," + String(y_scale, 0));
+}
+
+void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties properties,
+                   size_t len, size_t index, size_t total) {
+  last_mqtt_rx = millis(); 
+
+  String message = "";
+  for (size_t i = 0; i < len; i++) {
+    message += (char)payload[i];
+  }
+
+  // Intercept Dashboard Initialization Response
+  String mac = WiFi.macAddress();
+  if (String(topic) == "Init/" + mac) {
+    int comma1 = message.indexOf(',');
+    int comma2 = message.indexOf(',', comma1 + 1);
+    int comma3 = message.indexOf(',', comma2 + 1);
+    int comma4 = message.indexOf(',', comma3 + 1);
+
+    if (comma1 > 0 && comma4 > 0) {
+      robotName = message.substring(0, comma1);
+      x_offset = message.substring(comma1 + 1, comma2).toFloat();
+      y_offset = message.substring(comma2 + 1, comma3).toFloat();
+      x_scale = message.substring(comma3 + 1, comma4).toFloat();
+      y_scale = message.substring(comma4 + 1).toFloat();
+
+      Serial.println("--- SWARM INITIALIZED ---");
+      Serial.println("Identity: " + robotName);
+      
+      // Subscribe to our freshly assigned command topics
+      mqttClient.subscribe((robotName + "/#").c_str(), 0);
+      ArduinoOTA.setHostname(robotName.c_str()); 
+    }
+    return; // Exit function so we don't try to parse this string as a float
+  }
+
+  // Process standard telemetry commands
+  data = message.toFloat();
+
+  if (String(topic) == robotName + "/Kp1") { resetval(); Kp1 = data; }
+  else if (String(topic) == robotName + "/Kp2") { resetval(); Kp2 = data; }
+  else if (String(topic) == robotName + "/Kp3") { resetval(); Kp3 = data; }
+  else if (String(topic) == robotName + "/Ki1") { resetval(); Ki1 = data; }
+  else if (String(topic) == robotName + "/Ki2") { resetval(); Ki2 = data; }
+  else if (String(topic) == robotName + "/Kd1") { resetval(); Kd1 = data; }
+  else if (String(topic) == robotName + "/Kd2") { resetval(); Kd2 = data; }
+  else if (String(topic) == robotName + "/Kd3") { resetval(); Kd3 = data; }
+  else if (String(topic) == robotName + "/x_pos") {
+    portENTER_CRITICAL(&posMux); pending_x = data; got_x = true; portEXIT_CRITICAL(&posMux);
+  }
+  else if (String(topic) == robotName + "/y_pos") {
+    portENTER_CRITICAL(&posMux);
+    if (got_x) { pending_y = data; got_x = false; new_pos = true; }  // complete pair -> new sample
+    portEXIT_CRITICAL(&posMux);
+  }
+  else if (String(topic) == robotName + "/state") {
+    resetval();
+    if (state == 4 && int(data) != 4) { publishCalibResult("FAIL,cancelled"); }
+    state = int(data);
+    if (state == 4) { startCalibration(); }
+  }
+  else if (String(topic) == robotName + "/calib_duration") { CALIB_DURATION_MS = data * 1000; }
+  else if (String(topic) == robotName + "/calib_spin") { CALIB_SPIN = data; }
+  else if (String(topic) == robotName + "/desired_direction") { resetval(); desired_direction = data; }
+  else if (String(topic) == robotName + "/desired_rotation") { resetval(); desired_rotation = data; }
+  else if (String(topic) == robotName + "/desired_orientation") { resetval(); desired_orientation = data; }
+  else if (String(topic) == robotName + "/desired_x_pos") { resetval(); desired_x_pos = data; }
+  else if (String(topic) == robotName + "/desired_y_pos") { resetval(); desired_y_pos = data; }
+  else if (String(topic) == robotName + "/level") { level = constrain(data / 100, 0.0f, 1.0f); }
+  else if (String(topic) == robotName + "/max_cmd") { MAX_CMD = constrain(data, 0.0f, 90.0f); }
+  else if (String(topic) == robotName + "/slew_rate") { SLEW_RATE = constrain(data, 10.0f, 2000.0f); }
+  else if (String(topic) == robotName + "/max_speed") { MAX_SPEED = constrain(data, 10.0f, 5000.0f); }
+}
+
+void connectToMqtt() {
+  Serial.println("Connecting to MQTT...");
+  mqttClient.connect();
+}
+
+void onMqttConnect(bool sessionPresent) {
+  Serial.println("Connected to MQTT.");
+  
+  // Ask the Dashboard for Identity and Calibration on boot
+  String mac = WiFi.macAddress();
+  mqttClient.subscribe(("Init/" + mac).c_str(), 0); 
+  mqttClient.publish("Swarm/Hello", 0, false, mac.c_str());
+  
+  last_mqtt_rx = millis();
+}
+
+void onMqttDisconnect(AsyncMqttClientDisconnectReason reason) {
+  Serial.println("MQTT Disconnected.");
+  mqttReconnectTimer.once(2, connectToMqtt);
+}
+
+void connectToWifi() {
+  Serial.println("Connecting to WiFi...");
+  WiFi.begin(ssid, password);
+}
+
+void onWifiConnect(WiFiEvent_t event, WiFiEventInfo_t info) {
+  Serial.print("Connected! IP: ");
+  Serial.println(WiFi.localIP());
+  connectToMqtt();
+}
+
+void onWifiDisconnect(WiFiEvent_t event, WiFiEventInfo_t info) {
+  Serial.println("WiFi lost connection, reconnecting...");
+  wifiReconnectTimer.once(2, connectToWifi);
+}
+
+void setup() {
+  Serial.begin(115200);
+
+  Moteur1.attach(25, 1000, 2000);
+  Moteur2.attach(26, 1000, 2000);
+  Moteur3.attach(32, 1000, 2000);
+  // Send neutral right away so the bidirectional ESCs arm on 1500 us, never on a random pulse
+  Moteur1.write(NEUTRAL); Moteur2.write(NEUTRAL); Moteur3.write(NEUTRAL);
+
+  Wire.begin(21, 22);
+  compass.init();
+  compass.enableDefault();
+
+  WiFi.onEvent(onWifiConnect, ARDUINO_EVENT_WIFI_STA_GOT_IP);
+  WiFi.onEvent(onWifiDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  connectToWifi();
+
+  mqttClient.onConnect(onMqttConnect);
+  mqttClient.onDisconnect(onMqttDisconnect);
+  mqttClient.onMessage(onMqttMessage);
+  mqttClient.setServer(mqtt_server, mqttPort);
+
+  ArduinoOTA.onStart([]() { Moteur1.write(90); Moteur2.write(90); Moteur3.write(90); });
+  ArduinoOTA.begin();
+}
+
+void loop() {
+  ArduinoOTA.handle();
+
+  // Signed difference: last_mqtt_rx can be updated by the MQTT task just after millis() is read,
+  // which would make an unsigned difference wrap around to ~4 billion and trigger a false timeout.
+  unsigned long last_rx = last_mqtt_rx;
+  long since_rx = (long)(millis() - last_rx);
+  if (since_rx > 1000) {
+    if (state != 3) {
+      Serial.println("CRITICAL: MQTT timeout (" + String(since_rx) + " ms). Forcing STOP mode.");
+      if (state == 4) { publishCalibResult("FAIL,timeout"); }
+      state = 3;
+    }
+  }
+
+  unsigned long current_time = micros();
+  dt = (current_time - realtime) / 1000000.0; 
+
+  if (dt >= 0.01) {
+    compass.read();
+    float x = (compass.m.x - x_offset) / x_scale;
+    float y = (compass.m.y - y_offset) / y_scale;
+    float heading = atan2(y, x);
+    if (heading < 0) heading += 2 * PI;
+    measured_orientation = heading * 180.0 / PI;
+
+    // New camera position? -> run the outer position loop once (state 2 only)
+    if (takeNewPosition() && state == 2) { updatePositionLoop(); }
+
+    if (state == 0) {
+      dir_theta = desired_direction * pi / 180;
+      // NB: C fmod() keeps the sign, so the old fmod(x+180,360)-180 gave -350 instead of +10
+      headingerror = wrap180(desired_orientation - measured_orientation);
+      integral = clampIntegral(integral + headingerror * dt, Ki1, I_TERM_MAX_FORCE);
+      float pid1 = headingerror * Kp1 + integral * Ki1 + headingDerivative(headingerror, dt) * Kd1;
+
+      F1 = 2 * cos(dir_theta) / sqrt(3) + pid1;
+      F2 = -(cos(dir_theta) + sqrt(3) * sin(dir_theta)) / sqrt(3) + pid1;
+      F3 = -(cos(dir_theta) - sqrt(3) * sin(dir_theta)) / sqrt(3) + pid1;
+
+      M1 = 90 + F1 * 90 * sqrt(3) / 2;
+      M2 = 90 + F2 * 90 * sqrt(3) / 2; 
+      M3 = 90 + F3 * 90 * sqrt(3) / 2;
+
+      M1 = (M1 - 90) * level + 90;
+      M2 = (M2 - 90) * level + 90;
+      M3 = (M3 - 90) * level + 90;
+
+      previouserror = headingerror;
+      pid_fresh = false;
+    }
+
+    else if (state == 1) {
+      // Shortest-way rotation error (was not wrapped at all before: 355 deg -> 5 deg gave -350)
+      float roterror = wrap180(desired_rotation - measured_orientation);
+      integral = clampIntegral(integral + roterror * dt, Ki1, I_TERM_MAX_CMD);
+      float u = roterror * Kp1 + integral * Ki1 + headingDerivative(roterror, dt) * Kd1;
+      M1 = u + 90; M2 = u + 90; M3 = u + 90;
+      M1 = (M1 - 90) * level + 90; M2 = (M2 - 90) * level + 90; M3 = (M3 - 90) * level + 90;
+      previouserror = roterror;
+      pid_fresh = false;
+    }
+
+    else if (state == 2) {
+      // ---- OUTER LOOP: only on a new camera position (see updatePositionLoop) ----
+      // ---- INNER LOOP: heading hold, every 10 ms, with the last dir_theta / speedadjust ----
+      if (!outer_ready || millis() - last_pos_ms > POS_TIMEOUT_MS) {
+        speedadjust = 0;       // no (recent) position: don't translate blindly
+        outer_ready = false;   // next sample restarts the outer loop cleanly
+      }
+
+      headingerror = wrap180(desired_orientation - measured_orientation);
+      integral = clampIntegral(integral + headingerror * dt, Ki1, I_TERM_MAX_FORCE);
+      float pid1 = headingerror * Kp1 + integral * Ki1 + headingDerivative(headingerror, dt) * Kd1;
+
+      F1 = 2 * cos(dir_theta) / sqrt(3) + pid1;
+      F2 = -(cos(dir_theta) + sqrt(3) * sin(dir_theta)) / sqrt(3) + pid1;
+      F3 = -(cos(dir_theta) - sqrt(3) * sin(dir_theta)) / sqrt(3) + pid1;
+
+      M1 = 90 + F1 * 90 * sqrt(3) / 2; M2 = 90 + F2 * 90 * sqrt(3) / 2; M3 = 90 + F3 * 90 * sqrt(3) / 2;
+      M1 = (M1 - 90) * speedadjust + 90; M2 = (M2 - 90) * speedadjust + 90; M3 = (M3 - 90) * speedadjust + 90;
+      previouserror = headingerror;
+      pid_fresh = false;
+    }
+
+    else if (state == 3) { M1 = 90; M2 = 90; M3 = 90; }
+
+    else if (state == 4) {
+      // All three thrusters push the same way -> robot spins in place
+      M1 = 90 + CALIB_SPIN; M2 = 90 + CALIB_SPIN; M3 = 90 + CALIB_SPIN;
+
+      unsigned long elapsed = millis() - calib_start;
+      if (elapsed > CALIB_SETTLE_MS) {
+        if (compass.m.x < mx_min) mx_min = compass.m.x;
+        if (compass.m.x > mx_max) mx_max = compass.m.x;
+        if (compass.m.y < my_min) my_min = compass.m.y;
+        if (compass.m.y > my_max) my_max = compass.m.y;
+      }
+      calib_progress = 100.0 * elapsed / CALIB_DURATION_MS;
+      if (elapsed >= CALIB_DURATION_MS) { finishCalibration(); }
+    }
+
+    // ESC protection: amplitude limit, deadband, reversal guard, slew rate.
+    // Applies to every state, including STOP (ramped stop) and MQTT-timeout.
+    // M1..M3 now hold the command really sent, so the dashboard shows the true output.
+    float dt_out = min(dt, 0.05f);   // don't allow a huge step after a long blocking call
+    M1 = protectCommand(esc[0], M1, dt_out);
+    M2 = protectCommand(esc[1], M2, dt_out);
+    M3 = protectCommand(esc[2], M3, dt_out);
+
+    Moteur1.write(M1); Moteur2.write(M2); Moteur3.write(M3);
+    realtime = current_time; 
+  }
+
+  if (millis() - lastPub > 50 && robotName != "Unassigned") {
+    mqttClient.publish((robotName + "/measured_orientation").c_str(), 0, false, String(measured_orientation).c_str());
+    mqttClient.publish((robotName + "/M1").c_str(), 0, false, String(M1).c_str());
+    mqttClient.publish((robotName + "/M2").c_str(), 0, false, String(M2).c_str());
+    mqttClient.publish((robotName + "/M3").c_str(), 0, false, String(M3).c_str());
+    mqttClient.publish((robotName + "/computed_direction").c_str(), 0, false, String(computed_direction).c_str());
+    mqttClient.publish((robotName + "/pos_rejected").c_str(), 0, false, String((long)total_rejected).c_str());
+    if (state == 4) {
+      mqttClient.publish((robotName + "/calib_progress").c_str(), 0, false, String(calib_progress).c_str());
+    }
+    lastPub = millis();
+  }
+}

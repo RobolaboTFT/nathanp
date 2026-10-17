@@ -18,7 +18,8 @@ class VisionTracker:
         capture_width: int = 1280,
         capture_height: int = 720,
         display_width: int = 480,
-        display_height: int = 320
+        display_height: int = 320,
+        min_confidence: float = 0.5
     ):
         self.model_path = model_path
         self.camera_index = camera_index
@@ -26,6 +27,8 @@ class VisionTracker:
         self.capture_height = capture_height
         self.display_width = display_width
         self.display_height = display_height
+        # Detections below this YOLO confidence are ignored (YOLO keeps everything >= 0.25 by default)
+        self.min_confidence = min_confidence
         
         self.model: Optional[YOLO] = None
         self.cap: Optional[cv2.VideoCapture] = None
@@ -84,8 +87,16 @@ class VisionTracker:
         # Dimensions réelles de la frame lue (sécurité au cas où la caméra ignore nos requêtes de taille)
         h, w = frame.shape[:2]
 
+        # Garder UNE seule détection par robot : la plus confiante, et seulement si elle
+        # dépasse min_confidence. Avant, chaque box était envoyée : un faux positif de la même
+        # classe faisait "téléporter" le robot à l'autre bout de la piscine dans la même frame.
+        best = {}  # robot_id -> (confidence, scaled_cx, scaled_cy)
         for res in results:
             for box in res.boxes:
+                conf = float(box.conf)
+                if conf < self.min_confidence:
+                    continue
+
                 # Récupération des coordonnées de la bounding box
                 x1, y1, x2, y2 = box.xyxy[0].tolist()
                 
@@ -99,10 +110,14 @@ class VisionTracker:
                 
                 # L'IA classe les robots de 0 à 4. Les IDs système vont de 1 à 5.
                 robot_id = int(box.cls) + 1
-                
-                # Transmission des coordonnées via callback
-                if self.on_robot_detected:
-                    self.on_robot_detected(robot_id, scaled_cx, scaled_cy)
+
+                if robot_id not in best or conf > best[robot_id][0]:
+                    best[robot_id] = (conf, scaled_cx, scaled_cy)
+
+        # Transmission des coordonnées via callback (une position par robot et par frame)
+        if self.on_robot_detected:
+            for robot_id, (_, scaled_cx, scaled_cy) in best.items():
+                self.on_robot_detected(robot_id, scaled_cx, scaled_cy)
 
         # Transmission de l'image annotée pour l'UI
         if self.on_frame_ready:
