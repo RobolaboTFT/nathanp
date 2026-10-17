@@ -7,6 +7,7 @@ class ControlState(IntEnum):
     ORIENTATION = 1
     POSITION = 2
     STOP = 3
+    CALIBRATE = 4
 
 @dataclass
 class RobotState:
@@ -36,6 +37,8 @@ class RobotState:
     desired_x_pos: float = -1.0
     desired_y_pos: float = -1.0
     level: float = 0.0
+    calib_progress: float = 0.0
+    calib_status: str = ""
 
     def update_parameter(self, param_name: str, value: float) -> None:
         """

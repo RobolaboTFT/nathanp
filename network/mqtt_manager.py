@@ -16,7 +16,8 @@ class MQTTManager:
         # Callbacks exposés pour découpler le réseau de la logique métier/UI
         self.on_telemetry_received: Optional[Callable[[int, str, float], None]] = None
         self.on_connection_change: Optional[Callable[[bool], None]] = None
-        
+        self.on_calibration_result: Optional[Callable[[int, str], None]] = None
+
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
         self.client.on_message = self._on_message
@@ -73,7 +74,13 @@ class MQTTManager:
             self._handle_swarm_hello(payload)
             return
 
-        # 2. Reading telemetry
+        # 2. Compass auto-calibration result (text payload: "xo,yo,xs,ys" or "FAIL,<reason>")
+        if topic.startswith("Nemo") and topic.endswith("/calib_result"):
+            if self.on_calibration_result:
+                self.on_calibration_result(int(topic.split("/")[0][-1]), payload)
+            return
+
+        # 3. Reading telemetry
         try:
             parts = topic.split("/")
             if len(parts) == 2 and parts[0].startswith("Nemo"):
@@ -88,6 +95,17 @@ class MQTTManager:
             logger.debug(f"Payload ignored (non-float) -> Topic: {topic}, Payload: {payload}")
         except Exception as e:
             logger.error(f"Unexpected error from {topic} : {e}")
+
+    def update_calibration(self, robot_name: str, calib: list) -> Optional[list]:
+        """Replaces the calibration of a robot (by id) so the next handshake sends it.
+        Returns the previous calibration, or None if the robot is unknown."""
+        for robot_info in self.robots_config.values():
+            if robot_info["id"] == robot_name:
+                old = robot_info["calib"]
+                robot_info["calib"] = calib
+                return old
+        logger.warning(f"Calibration received for unknown robot {robot_name}")
+        return None
 
     def _handle_swarm_hello(self, mac_address: str) -> None:
         """Answers a robot that responds to the handshake by giving its calibration and ID."""

@@ -1,5 +1,6 @@
 import tkinter as tk
 from tkinter import ttk  # Import ttk for the Notebook (tabs)
+from tkinter import messagebox
 import platform
 import queue
 from PIL import Image, ImageTk
@@ -40,6 +41,7 @@ class DashboardUI:
         self.on_command: Optional[Callable[[int, str, float], None]] = None
         self.on_connect_request: Optional[Callable[[str, int], None]] = None
         self.on_picture_toggle: Optional[Callable[[bool], None]] = None
+        self.on_snapshot_request: Optional[Callable[[], None]] = None
         self.on_window_close: Optional[Callable[[], None]] = None
 
         # --- Hungarian shape assignment ---
@@ -233,10 +235,20 @@ class DashboardUI:
         tk.Button(frame_ctrl, text="STOP", command=self._trigger_stop, 
                   highlightbackground='red', fg='red', font=("Helvetica", 10, "bold")).pack(pady=10)
 
+        # Compass auto-calibration
+        tk.Button(frame_ctrl, text="Calibrate compass", command=self._trigger_calibration).pack()
+        self.lbl_calib = tk.Label(frame_ctrl, text="", font=("Helvetica", 10))
+        self.lbl_calib.pack(pady=(0, 10))
+
         # PIDs
         frame_pid_info = tk.Frame(self.frame_robot)
         frame_pid_info.pack(side=tk.LEFT, padx=10, fill=tk.Y)
-        
+
+        # When checked, PID and Level values are sent to every robot
+        self.apply_all_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(frame_pid_info, text="Apply PID & Level to all robots", variable=self.apply_all_var,
+                       font=("Helvetica", 10, "bold")).pack(side=tk.TOP, pady=(0, 5))
+
         frame_pid = tk.LabelFrame(frame_pid_info, text="PID Controller", font=("Helvetica", 13, "bold"))
         frame_pid.pack(side=tk.TOP)
         
@@ -287,6 +299,7 @@ class DashboardUI:
         self.canvas_pic = tk.Canvas(frame_pic, width=20, height=20)
         self.indicator_pic = self.canvas_pic.create_oval(2, 2, 18, 18, fill="red")
         self.canvas_pic.pack(side=tk.LEFT, padx=5)
+        tk.Button(frame_pic, text="Snapshot", command=self._take_snapshot).pack(side=tk.LEFT)
 
         # Canvas Targeting
         self.canvas_target = tk.Canvas(self.frame_vis, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1', cursor="tcross")
@@ -307,15 +320,33 @@ class DashboardUI:
         if self.on_command:
             self.on_command(r_id, "state", float(ControlState.STOP.value))
 
-    def _send_pids(self, params: list):
+    def _trigger_calibration(self):
         r_id = self.selected_robot_id.get()
+        if not messagebox.askyesno("Compass calibration",
+                                   f"Nemo {r_id} will spin in place for about 20 s.\n"
+                                   "Make sure it is in open water, away from walls and other robots.\n\nStart?"):
+            return
+        if r_id in self.swarm_states:
+            self.swarm_states[r_id].calib_status = ""
+            self.swarm_states[r_id].calib_progress = 0.0
+        if self.on_command:
+            self.on_command(r_id, "state", float(ControlState.CALIBRATE.value))
+
+    def _target_robot_ids(self) -> list:
+        """Robots that PID / Level settings apply to: all of them, or only the selected one."""
+        if self.apply_all_var.get():
+            return list(range(1, 6))
+        return [self.selected_robot_id.get()]
+
+    def _send_pids(self, params: list):
         if self.on_command:
             for p in params:
                 try:
                     val = float(self.pid_vars[p].get())
-                    self.on_command(r_id, p, val)
                 except ValueError:
-                    pass
+                    continue
+                for r_id in self._target_robot_ids():
+                    self.on_command(r_id, p, val)
 
     def _on_orientation_change(self, val):
         r_id = self.selected_robot_id.get()
@@ -342,9 +373,9 @@ class DashboardUI:
                 pass
 
     def _on_level_change(self, val):
-        r_id = self.selected_robot_id.get()
         if self.on_command:
-            self.on_command(r_id, "level", float(val))
+            for r_id in self._target_robot_ids():
+                self.on_command(r_id, "level", float(val))
 
     def _on_level_click(self, event):
         length = self.scale_level.winfo_height()
@@ -512,6 +543,14 @@ class DashboardUI:
         if self.on_picture_toggle:
             self.on_picture_toggle(self.pic_on)
 
+    def _take_snapshot(self):
+        """Saves a single picture. The indicator flashes blue as feedback."""
+        if self.on_snapshot_request:
+            self.on_snapshot_request()
+        self.canvas_pic.itemconfig(self.indicator_pic, fill="blue")
+        self.root.after(200, lambda: self.canvas_pic.itemconfig(
+            self.indicator_pic, fill="green" if self.pic_on else "red"))
+
     def _handle_close(self):
         if self.on_window_close:
             self.on_window_close()
@@ -551,5 +590,11 @@ class DashboardUI:
             self.lbl_compass.config(text=f"Compass: {state.measured_orientation:.1f}°")
             self.lbl_dir.config(text=f"Computed Dir: {state.computed_direction:.1f}°")
             self.lbl_pos.config(text=f"Position: ({int(state.x_pos)}, {int(state.y_pos)})")
+            if state.calib_status:
+                self.lbl_calib.config(text=state.calib_status)
+            elif state.state == ControlState.CALIBRATE:
+                self.lbl_calib.config(text=f"Calibrating... {state.calib_progress:.0f}%")
+            else:
+                self.lbl_calib.config(text="")
             
         self.root.after(100, self._start_refresh_loop)

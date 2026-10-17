@@ -1,5 +1,6 @@
 import json
 import os
+import shutil
 import logging
 import tkinter as tk
 import cv2
@@ -43,7 +44,8 @@ class SwarmOrchestrator:
         self.ui = DashboardUI(self.root, self.swarm_states)
         
         self.is_recording_pictures = False
-        
+        self.snapshot_requested = False  # save only the next frame
+
         # 3. Wiring of events between subsystems (callbacks)
         self._wire_events()
 
@@ -63,11 +65,13 @@ class SwarmOrchestrator:
         # Network > UI
         self.mqtt.on_telemetry_received = self._handle_telemetry
         self.mqtt.on_connection_change = self.ui.set_connection_status
+        self.mqtt.on_calibration_result = self._handle_calibration_result
         
         # UI > Network
         self.ui.on_command = self._handle_ui_command
         self.ui.on_connect_request = self._handle_connect_request
         self.ui.on_picture_toggle = self._handle_picture_toggle
+        self.ui.on_snapshot_request = self._handle_snapshot_request
         self.ui.on_window_close = self.shutdown
         self.ui.on_optimized_shape_request = self._handle_optimized_shape_request
         
@@ -83,6 +87,45 @@ class SwarmOrchestrator:
         """Receive info and update the local state."""
         if robot_id in self.swarm_states:
             self.swarm_states[robot_id].update_parameter(param, value)
+
+    def _handle_calibration_result(self, robot_id: int, payload: str):
+        """A robot finished its compass auto-calibration. Save the new values in config.json.
+        Called from the MQTT thread."""
+        if payload.startswith("FAIL"):
+            status = f"Failed: {payload.partition(',')[2]}"
+            logger.warning(f"Nemo{robot_id} compass calibration {status}")
+        else:
+            try:
+                calib = [int(round(float(v))) for v in payload.split(",")]
+                if len(calib) != 4:
+                    raise ValueError
+            except ValueError:
+                logger.error(f"Invalid calibration payload from Nemo{robot_id}: {payload}")
+                return
+            old = self.mqtt.update_calibration(f"Nemo{robot_id}", calib)
+            if old is None:
+                status = f"Done (not saved, unknown robot): {calib}"
+            else:
+                self._save_config()
+                status = f"Done: {', '.join(map(str, calib))}"
+                logger.info(f"Nemo{robot_id} compass calibration updated: {old} -> {calib}")
+
+        if robot_id in self.swarm_states:
+            self.swarm_states[robot_id].calib_status = status
+            self.swarm_states[robot_id].state = ControlState.STOP  # the robot stops by itself at the end
+
+    def _save_config(self):
+        """Writes the config back to config.json (one robot per line), keeping a .bak of the previous file."""
+        try:
+            if os.path.exists("config.json"):
+                shutil.copyfile("config.json", "config.json.bak")
+            robots = self.config.get("robots", {})
+            robot_lines = ",\n".join(f"    {json.dumps(mac)}: {json.dumps(info)}" for mac, info in robots.items())
+            network = json.dumps(self.config.get("network", {}), indent=2).replace("\n", "\n  ")
+            with open("config.json", "w") as f:
+                f.write(f'{{\n  "network": {network},\n  "robots": {{\n{robot_lines}\n  }}\n}}\n')
+        except Exception as e:
+            logger.error(f"Failed to save config.json: {e}")
 
     def _handle_ui_command(self, robot_id: int, param: str, value: float):
         """Receive a command from the UI and send it to the robot."""
@@ -106,14 +149,15 @@ class SwarmOrchestrator:
             self.mqtt.publish(f"Nemo{robot_id}/x_pos", x)
             self.mqtt.publish(f"Nemo{robot_id}/y_pos", y)
 
-    def _handle_frame_ready(self, rgb_frame):
-        """New anotated frame from the vision system is ready. 
-        Send it to the UI and optionally save it."""
+    def _handle_frame_ready(self, rgb_frame, raw_frame):
+        """New anotated frame from the vision system is ready.
+        Send it to the UI and optionally save the raw camera frame
+        (no bounding boxes, full resolution) so it can be used for training."""
         self.ui.update_video_frame(rgb_frame)
-        if self.is_recording_pictures:
-            bgr_frame = cv2.cvtColor(rgb_frame, cv2.COLOR_RGB2BGR)
+        if self.is_recording_pictures or self.snapshot_requested:
+            self.snapshot_requested = False
             filename = f"Pic/img_{int(time.time() * 1000)}.png"
-            cv2.imwrite(filename, bgr_frame)
+            cv2.imwrite(filename, raw_frame)
 
     def _handle_optimized_shape_request(self, targets: list):
         """
@@ -169,6 +213,12 @@ class SwarmOrchestrator:
         if is_recording:
             os.makedirs("Pic", exist_ok=True)
         logger.info(f"Enregistrement d'images: {'ON' if is_recording else 'OFF'}")
+
+    def _handle_snapshot_request(self):
+        """Save only the next camera frame."""
+        os.makedirs("Pic", exist_ok=True)
+        self.snapshot_requested = True
+        logger.info("Snapshot: next frame will be saved")
 
     # ==========================================
     # LOOP START / STOP
