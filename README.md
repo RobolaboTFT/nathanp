@@ -65,7 +65,7 @@ project/
 *   **Python:** Python 3.x
 *   **Hardware:** ESP32 development board, 3x servos per robot, LSM303 compass, Webcam.
 *   **External Systems:** Mosquitto MQTT Broker running on the network.
-*   **Python Packages:** `paho-mqtt`, `pygame`, `opencv-python`, `ultralytics`, `Pillow`, `numpy`.
+*   **Python Packages:** `paho-mqtt`, `pygame`, `opencv-python`, `ultralytics`, `lap` (needed by ByteTrack), `Pillow`, `numpy`.
 *   **Arduino Libraries:** `WiFi`, `AsyncMqttClient`, `Ticker`, `ESP32Servo`, `Wire`, `LSM303`, `ArduinoOTA`.
 
 ## Installation
@@ -75,7 +75,7 @@ project/
     cd <repository_directory>
     python -m venv venv
     source venv/bin/activate  # On Windows: venv\Scripts\activate
-    pip install paho-mqtt pygame opencv-python ultralytics Pillow numpy
+    pip install paho-mqtt pygame opencv-python ultralytics lap Pillow numpy
     ```
 2.  **Install MQTT Broker:**
     Install Mosquitto (or another MQTT broker) on the machine that will host the server.

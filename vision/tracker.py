@@ -19,7 +19,12 @@ class VisionTracker:
         capture_height: int = 720,
         display_width: int = 480,
         display_height: int = 320,
-        min_confidence: float = 0.5
+        min_confidence: float = 0.5,
+        tracker_config: str = "bytetrack.yaml",
+        min_hits: int = 3,
+        vote_decay: float = 0.9,
+        lost_patience: int = 15,
+        max_jump: float = 60.0
     ):
         self.model_path = model_path
         self.camera_index = camera_index
@@ -27,9 +32,23 @@ class VisionTracker:
         self.capture_height = capture_height
         self.display_width = display_width
         self.display_height = display_height
-        # Detections below this YOLO confidence are ignored (YOLO keeps everything >= 0.25 by default)
+        # Confiance moyenne récente qu'une track doit avoir pour prendre un robot ; elle le garde
+        # tant qu'elle reste au-dessus de la moitié (ByteTrack suit aussi des boxes à 0.1)
         self.min_confidence = min_confidence
-        
+
+        # Suivi ByteTrack : relie les boxes d'une frame à l'autre (track ID), puis on décide
+        # quelle track correspond à quel robot.
+        self.tracker_config = tracker_config
+        # Nombre de frames où une nouvelle track doit être vue avant de pouvoir représenter un robot
+        self.min_hits = min_hits
+        # Mémoire du vote de classe par track (0.9 ≈ les ~10 dernières frames comptent le plus)
+        self.vote_decay = vote_decay
+        # Pendant ce nombre de frames après la perte d'un robot, seule une track proche de sa
+        # dernière position (max_jump, en pixels d'affichage) peut le reprendre
+        self.lost_patience = lost_patience
+        self.max_jump = max_jump
+        self._reset_tracking()
+
         self.model: Optional[YOLO] = None
         self.cap: Optional[cv2.VideoCapture] = None
         
@@ -43,7 +62,8 @@ class VisionTracker:
         try:
             logger.info(f"Chargement du modèle YOLO : {self.model_path}")
             self.model = YOLO(self.model_path)
-            
+            self._reset_tracking()
+
             logger.info(f"Ouverture de la caméra index {self.camera_index}")
             # Note: cv2.CAP_AVFOUNDATION est spécifique à macOS. 
             # Pour une compatibilité multiplateforme, on laisse OpenCV choisir le meilleur backend par défaut, 
@@ -81,51 +101,118 @@ class VisionTracker:
             logger.debug("Frame ignorée ou illisible.")
             return
 
-        # Inférence YOLO
-        results = self.model(frame, verbose=False)
-        
+        # Inférence YOLO + suivi ByteTrack (persist=True : les tracks sont conservées entre les frames)
+        results = self.model.track(frame, persist=True, tracker=self.tracker_config, verbose=False)
+
         # Dimensions réelles de la frame lue (sécurité au cas où la caméra ignore nos requêtes de taille)
         h, w = frame.shape[:2]
 
-        # Garder UNE seule détection par robot : la plus confiante, et seulement si elle
-        # dépasse min_confidence. Avant, chaque box était envoyée : un faux positif de la même
-        # classe faisait "téléporter" le robot à l'autre bout de la piscine dans la même frame.
-        best = {}  # robot_id -> (confidence, scaled_cx, scaled_cy)
-        for res in results:
-            for box in res.boxes:
-                conf = float(box.conf)
-                if conf < self.min_confidence:
-                    continue
+        tracks = []  # (track_id, classe 0-4, confiance, box xyxy, scaled_cx, scaled_cy)
+        boxes = results[0].boxes
+        if boxes.id is not None:  # None tant qu'aucune track n'est confirmée
+            for track_id, cls, conf, xyxy in zip(boxes.id.int().tolist(), boxes.cls.int().tolist(),
+                                                 boxes.conf.tolist(), boxes.xyxy.tolist()):
+                x1, y1, x2, y2 = xyxy
+                # Centre de la box, mis à l'échelle par rapport aux dimensions d'affichage cibles
+                scaled_cx = self.display_width * ((x1 + x2) / 2.0 / w)
+                scaled_cy = self.display_height * ((y1 + y2) / 2.0 / h)
+                tracks.append((track_id, cls, conf, xyxy, scaled_cx, scaled_cy))
 
-                # Récupération des coordonnées de la bounding box
-                x1, y1, x2, y2 = box.xyxy[0].tolist()
-                
-                # Calcul du centre
-                cx = (x1 + x2) / 2.0
-                cy = (y1 + y2) / 2.0
-                
-                # Mise à l'échelle par rapport aux dimensions d'affichage cibles
-                scaled_cx = self.display_width * (cx / w)
-                scaled_cy = self.display_height * (cy / h)
-                
-                # L'IA classe les robots de 0 à 4. Les IDs système vont de 1 à 5.
-                robot_id = int(box.cls) + 1
-
-                if robot_id not in best or conf > best[robot_id][0]:
-                    best[robot_id] = (conf, scaled_cx, scaled_cy)
+        assigned = self._assign_tracks(tracks)  # robot_id -> track_id
 
         # Transmission des coordonnées via callback (une position par robot et par frame)
+        by_id = {t[0]: t for t in tracks}
         if self.on_robot_detected:
-            for robot_id, (_, scaled_cx, scaled_cy) in best.items():
+            for robot_id, track_id in assigned.items():
+                _, _, _, _, scaled_cx, scaled_cy = by_id[track_id]
                 self.on_robot_detected(robot_id, scaled_cx, scaled_cy)
 
         # Transmission de l'image annotée pour l'UI
         if self.on_frame_ready:
-            # results[0].plot() génère l'image avec les bounding boxes
-            annotated_frame = results[0].plot()
+            annotated_frame = self._draw(frame, tracks, assigned)
             # Redimensionnement et conversion BGR (OpenCV) vers RGB (Tkinter/Standard)
             resized_frame = cv2.resize(annotated_frame, (self.display_width, self.display_height))
             rgb_frame = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
             
             # frame : image brute, sans annotations ni redimensionnement
             self.on_frame_ready(rgb_frame, frame)
+
+    def _reset_tracking(self) -> None:
+        """Oublie toutes les tracks (au démarrage ou au changement de modèle)."""
+        self._frame_idx = 0
+        self._votes = {}       # track_id -> np.array(5) : votes de classe pondérés par la confiance
+        self._hits = {}        # track_id -> nombre de frames où la track a été vue
+        self._conf = {}        # track_id -> moyenne glissante de la confiance
+        self._last_seen = {}   # track_id -> dernière frame où la track a été vue
+        self._owner = {}       # robot_id -> track_id qui représente ce robot
+        self._robot_pos = {}   # robot_id -> (frame, scaled_cx, scaled_cy) dernière position envoyée
+
+    def _assign_tracks(self, tracks) -> dict:
+        """
+        Décide quelle track représente quel robot. Règles :
+        - le nom d'une track est le vote majoritaire de ses dernières frames, pas la classe
+          de la frame courante (une erreur ponctuelle ne la renomme pas) ;
+        - un robot garde sa track tant qu'elle est visible ;
+        - une nouvelle track ne prend un robot qu'après min_hits frames, et seulement près de
+          sa dernière position s'il a été perdu il y a moins de lost_patience frames.
+        Une fausse box isolée à l'autre bout de la piscine ne déplace donc plus le robot.
+        """
+        self._frame_idx += 1
+        label = {}
+        for track_id, cls, conf, _, _, _ in tracks:
+            votes = self._votes.get(track_id, np.zeros(len(self.model.names) if self.model else 5))
+            votes = votes * self.vote_decay
+            votes[cls] += conf
+            self._votes[track_id] = votes
+            self._hits[track_id] = self._hits.get(track_id, 0) + 1
+            self._conf[track_id] = 0.7 * self._conf.get(track_id, conf) + 0.3 * conf
+            self._last_seen[track_id] = self._frame_idx
+            # L'IA classe les robots de 0 à 4. Les IDs système vont de 1 à 5.
+            label[track_id] = int(votes.argmax()) + 1
+        pos = {t[0]: (t[4], t[5]) for t in tracks}
+
+        assigned = {}  # robot_id -> track_id
+        # 1) Chaque robot garde sa track si elle est visible, porte toujours son nom et reste assez sûre
+        for robot_id, track_id in self._owner.items():
+            if label.get(track_id) == robot_id and self._conf[track_id] >= self.min_confidence / 2:
+                assigned[robot_id] = track_id
+
+        # 2) Robots sans track visible : chercher une track candidate fiable
+        used = set(assigned.values())
+        for robot_id in sorted(set(label.values()) - set(assigned)):
+            candidates = [t for t, r in label.items() if r == robot_id and t not in used
+                          and self._hits[t] >= self.min_hits and self._conf[t] >= self.min_confidence]
+            last = self._robot_pos.get(robot_id)
+            if last and self._frame_idx - last[0] <= self.lost_patience:
+                candidates = [t for t in candidates
+                              if np.hypot(pos[t][0] - last[1], pos[t][1] - last[2]) <= self.max_jump]
+            if candidates:
+                # La track la plus ancienne (vue le plus souvent) est la plus fiable
+                track_id = max(candidates, key=lambda t: (self._hits[t], self._conf[t]))
+                assigned[robot_id] = track_id
+                used.add(track_id)
+
+        for robot_id, track_id in assigned.items():
+            self._owner[robot_id] = track_id
+            self._robot_pos[robot_id] = (self._frame_idx, *pos[track_id])
+
+        # Oublier les tracks disparues depuis longtemps
+        for track_id in [t for t, f in self._last_seen.items() if self._frame_idx - f > 300]:
+            for d in (self._votes, self._hits, self._conf, self._last_seen):
+                d.pop(track_id, None)
+        return assigned
+
+    def _draw(self, frame: np.ndarray, tracks, assigned: dict) -> np.ndarray:
+        """Dessine les robots retenus (vert, avec leur nom) et les boxes ignorées (gris)."""
+        img = frame.copy()
+        robot_of = {t: r for r, t in assigned.items()}
+        for track_id, cls, conf, (x1, y1, x2, y2), _, _ in tracks:
+            p1, p2 = (int(x1), int(y1)), (int(x2), int(y2))
+            if track_id in robot_of:
+                name = self.model.names[robot_of[track_id] - 1]
+                cv2.rectangle(img, p1, p2, (0, 200, 0), 3)
+                cv2.putText(img, f"{name} {conf:.2f}", (p1[0], p1[1] - 8),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 200, 0), 2)
+            else:
+                cv2.rectangle(img, p1, p2, (160, 160, 160), 1)
+        return img
