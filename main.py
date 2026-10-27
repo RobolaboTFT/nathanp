@@ -7,6 +7,8 @@ import cv2
 import time
 import sys
 import math                  
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np           
 from scipy.optimize import linear_sum_assignment  
 from typing import Dict, Any
@@ -45,6 +47,12 @@ class SwarmOrchestrator:
         
         self.is_recording_pictures = False
         self.snapshot_requested = False  # save only the next frame
+        self.snapshot_saved = threading.Event()  # set once the requested frame is written
+        self.last_snapshot_path = None
+
+        # Remote snapshot trigger (e.g. iPhone Shortcut): GET http://<mac-ip>:<port>/snapshot
+        self.snapshot_port = network_cfg.get("snapshot_port", 8080)
+        self.http_server = None
 
         # 3. Wiring of events between subsystems (callbacks)
         self._wire_events()
@@ -158,6 +166,8 @@ class SwarmOrchestrator:
             self.snapshot_requested = False
             filename = f"Pic/img_{int(time.time() * 1000)}.png"
             cv2.imwrite(filename, raw_frame)
+            self.last_snapshot_path = filename
+            self.snapshot_saved.set()
 
     def _handle_optimized_shape_request(self, targets: list):
         """
@@ -217,8 +227,49 @@ class SwarmOrchestrator:
     def _handle_snapshot_request(self):
         """Save only the next camera frame."""
         os.makedirs("Pic", exist_ok=True)
+        self.snapshot_saved.clear()
         self.snapshot_requested = True
         logger.info("Snapshot: next frame will be saved")
+
+    # ==========================================
+    # REMOTE SNAPSHOT (HTTP)
+    # ==========================================
+
+    def _start_http_server(self):
+        """Small HTTP server so a phone on the same Wi-Fi can trigger a snapshot."""
+        orchestrator = self
+
+        class SnapshotHandler(BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path.rstrip("/") != "/snapshot":
+                    self._reply(404, "Not found. Use /snapshot")
+                    return
+                orchestrator._handle_snapshot_request()
+                # Wait for the vision loop to write the next frame (runs every ~30 ms)
+                if orchestrator.snapshot_saved.wait(timeout=3):
+                    self._reply(200, f"Snapshot saved: {orchestrator.last_snapshot_path}")
+                else:
+                    orchestrator.snapshot_requested = False
+                    self._reply(503, "No camera frame received, snapshot not saved")
+
+            def _reply(self, code: int, text: str):
+                body = text.encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format, *args):
+                logger.info(f"HTTP {self.client_address[0]} - {format % args}")
+
+        try:
+            self.http_server = ThreadingHTTPServer(("0.0.0.0", self.snapshot_port), SnapshotHandler)
+        except OSError as e:
+            logger.error(f"Remote snapshot server not started on port {self.snapshot_port}: {e}")
+            return
+        threading.Thread(target=self.http_server.serve_forever, daemon=True).start()
+        logger.info(f"Remote snapshot ready: http://<this-mac-ip>:{self.snapshot_port}/snapshot")
 
     # ==========================================
     # LOOP START / STOP
@@ -242,6 +293,8 @@ class SwarmOrchestrator:
                 self._vision_loop()
             else:
                 logger.error("Failed to start the vision system. Interface launched without camera.")
+            # Started even without camera so the phone gets an explicit error instead of a timeout
+            self._start_http_server()
         
         logger.info("Lancement de l'interface graphique.")
         self.root.mainloop()
@@ -254,6 +307,8 @@ class SwarmOrchestrator:
                 self.mqtt.publish(f"Nemo{i}/state", float(ControlState.STOP.value))
         except Exception:
             pass
+        if self.http_server:
+            self.http_server.shutdown()
         self.vision.stop()
         self.mqtt.stop()
         logger.info("Complete shutdown.")
