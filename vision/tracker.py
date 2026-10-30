@@ -17,14 +17,14 @@ class VisionTracker:
         camera_index: int = 0,
         capture_width: int = 1280,
         capture_height: int = 720,
-        display_width: int = 480,
-        display_height: int = 320,
+        display_width: int = 640,
+        display_height: int = 360,
         min_confidence: float = 0.5,
         tracker_config: str = "bytetrack.yaml",
         min_hits: int = 3,
         vote_decay: float = 0.9,
         lost_patience: int = 15,
-        max_jump: float = 60.0
+        max_jump: float = 75.0
     ):
         self.model_path = model_path
         self.camera_index = camera_index
@@ -54,7 +54,7 @@ class VisionTracker:
         
         # Callbacks pour injecter les données dans l'orchestrateur externe
         self.on_robot_detected: Optional[Callable[[int, float, float], None]] = None
-        # (image annotée RGB redimensionnée pour l'UI, image brute BGR de la caméra)
+        # (image annotée RGB redimensionnée pour l'UI, au ratio de la caméra ; image brute BGR de la caméra)
         self.on_frame_ready: Optional[Callable[[np.ndarray, np.ndarray], None]] = None
 
     def start(self) -> bool:
@@ -106,6 +106,12 @@ class VisionTracker:
 
         # Dimensions réelles de la frame lue (sécurité au cas où la caméra ignore nos requêtes de taille)
         h, w = frame.shape[:2]
+        # Repère d'affichage (display_width x display_height, même ratio que la caméra) : l'image y est
+        # mise à l'échelle sans déformation, centrée, et les positions des robots utilisent la même
+        # transformation, donc une position correspond exactement à un pixel de la vidéo du dashboard
+        scale = min(self.display_width / w, self.display_height / h)
+        off_x = (self.display_width - w * scale) / 2.0
+        off_y = (self.display_height - h * scale) / 2.0
 
         tracks = []  # (track_id, classe 0-4, confiance, box xyxy, scaled_cx, scaled_cy)
         boxes = results[0].boxes
@@ -113,9 +119,9 @@ class VisionTracker:
             for track_id, cls, conf, xyxy in zip(boxes.id.int().tolist(), boxes.cls.int().tolist(),
                                                  boxes.conf.tolist(), boxes.xyxy.tolist()):
                 x1, y1, x2, y2 = xyxy
-                # Centre de la box, mis à l'échelle par rapport aux dimensions d'affichage cibles
-                scaled_cx = self.display_width * ((x1 + x2) / 2.0 / w)
-                scaled_cy = self.display_height * ((y1 + y2) / 2.0 / h)
+                # Centre de la box, exprimé dans le repère d'affichage
+                scaled_cx = off_x + scale * (x1 + x2) / 2.0
+                scaled_cy = off_y + scale * (y1 + y2) / 2.0
                 tracks.append((track_id, cls, conf, xyxy, scaled_cx, scaled_cy))
 
         assigned = self._assign_tracks(tracks)  # robot_id -> track_id
@@ -130,8 +136,10 @@ class VisionTracker:
         # Transmission de l'image annotée pour l'UI
         if self.on_frame_ready:
             annotated_frame = self._draw(frame, tracks, assigned)
-            # Redimensionnement et conversion BGR (OpenCV) vers RGB (Tkinter/Standard)
-            resized_frame = cv2.resize(annotated_frame, (self.display_width, self.display_height))
+            # Redimensionnement en gardant le ratio de la caméra (pas de déformation),
+            # puis conversion BGR (OpenCV) vers RGB (Tkinter/Standard)
+            resized_frame = cv2.resize(annotated_frame, (round(w * scale), round(h * scale)),
+                                       interpolation=cv2.INTER_AREA)
             rgb_frame = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
             
             # frame : image brute, sans annotations ni redimensionnement

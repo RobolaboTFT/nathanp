@@ -15,7 +15,7 @@ class DashboardUI:
     Tkinter interface. Does not handle any logic.
     Purely displays and captures user input.
     """
-    def __init__(self, root: tk.Tk, swarm_states: Dict[int, RobotState]):
+    def __init__(self, root: tk.Tk, swarm_states: Dict[int, RobotState], frame_size: Tuple[int, int] = (640, 360)):
         self.root = root
         self.root.title("NEMO Project DashBoard")
         self.swarm_states = swarm_states
@@ -32,7 +32,8 @@ class DashboardUI:
         self.video_queue = queue.Queue(maxsize=2)
         
         # Dimensions
-        self.CANVAS_W, self.CANVAS_H = 480, 320
+        # Shared coordinate frame (16:9 like the camera): video, target canvases and robot positions
+        self.CANVAS_W, self.CANVAS_H = frame_size
         self.CIRC_SIZE = 200
         self.CIRC_CENTER = self.CIRC_SIZE // 2
         self.CIRC_RADIUS = 70
@@ -72,10 +73,10 @@ class DashboardUI:
         self.tab_main.grid_columnconfigure(1, weight=1)
 
         self.frame_robot = tk.LabelFrame(self.tab_main, text="Robot Nemo 1", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
-        self.frame_robot.grid(row=0, column=0, sticky="nw", padx=20, pady=10)
+        self.frame_robot.grid(row=0, column=0, sticky="nw", padx=10, pady=10)
         
         self.frame_comm = tk.LabelFrame(self.tab_main, text="Swarm", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
-        self.frame_comm.grid(row=1, column=0, sticky="sw", padx=20, pady=10)
+        self.frame_comm.grid(row=1, column=0, sticky="sw", padx=10, pady=10)
         
         self.frame_vis = tk.LabelFrame(self.tab_main, text="Visualisation", borderwidth=2, relief=tk.GROOVE, font=("Calibri", 20, "bold"))
         self.frame_vis.grid(row=0, column=1, rowspan=2, sticky="w", padx=0, pady=10)
@@ -143,8 +144,8 @@ class DashboardUI:
         
         for i in range(1, 6):
             # Initial positioning
-            x_offset = 45 + (i - 1) * 67
-            y_offset = 120
+            x_offset = self.CANVAS_W * (2 * i - 1) / 10
+            y_offset = self.CANVAS_H // 2
             
             # Adaptive text color for readability
             text_color = "white" if colors[i-1] in ["blue", "gray35", "red"] else "black"
@@ -288,11 +289,14 @@ class DashboardUI:
         tk.Button(row, text="OK", command=lambda p=params: self._send_pids(p)).pack(side=tk.LEFT, padx=5)
 
     def _build_visualization_panel(self):
-        """Builds the video display and targeting area."""
-        # Video canvas
-        self.canvas_video = tk.Canvas(self.frame_vis, width=self.CANVAS_W, height=self.CANVAS_H, bg="black")
+        """Builds the video display, which is also the targeting area (click = target)."""
+        # Video canvas: same frame as the robot positions, so a click is a target on the video
+        self.canvas_video = tk.Canvas(self.frame_vis, width=self.CANVAS_W, height=self.CANVAS_H, bg="black", cursor="tcross")
         self.canvas_video.pack(pady=5)
         self.img_id = self.canvas_video.create_image(self.CANVAS_W//2, self.CANVAS_H//2, anchor=tk.CENTER)
+        # Created after the image so it is drawn on top of the video
+        self.target_ui = self.canvas_video.create_oval(0, 0, 0, 0, outline="red", width=2)
+        self.canvas_video.bind("<Button-1>", self._on_video_click)
         frame_pic = tk.Frame(self.frame_vis)
         frame_pic.pack()
         tk.Button(frame_pic, text="Save Picture", command=self._toggle_picture).pack(side=tk.LEFT)
@@ -300,12 +304,6 @@ class DashboardUI:
         self.indicator_pic = self.canvas_pic.create_oval(2, 2, 18, 18, fill="red")
         self.canvas_pic.pack(side=tk.LEFT, padx=5)
         tk.Button(frame_pic, text="Snapshot", command=self._take_snapshot).pack(side=tk.LEFT)
-
-        # Canvas Targeting
-        self.canvas_target = tk.Canvas(self.frame_vis, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1', cursor="tcross")
-        self.canvas_target.pack(pady=5)
-        self.canvas_target.bind("<Button-1>", self._on_target_canvas_click)
-        self.target_ui = self.canvas_target.create_oval(0, 0, 0, 0, outline="red", width=2)
 
     # ==========================================
     # PRIVATE METHODS (inputs) 
@@ -402,10 +400,10 @@ class DashboardUI:
             self.on_command(r_id, "desired_direction", float(deg))
             self.on_command(r_id, "state", float(ControlState.DIRECTION.value))
 
-    def _on_target_canvas_click(self, event):
+    def _on_video_click(self, event):
         x, y = event.x, event.y
         r = 16
-        self.canvas_target.coords(self.target_ui, x - r, y - r, x + r, y + r)
+        self.canvas_video.coords(self.target_ui, x - r, y - r, x + r, y + r)
         
         r_id = self.selected_robot_id.get()
         if self.on_command:
@@ -430,7 +428,7 @@ class DashboardUI:
         """Moves the grabbed robot following the mouse."""
         if self.dragged_shape_id is not None:
             r = 12
-            # Keep the circle inside the canvas (360x240)
+            # Keep the circle inside the canvas
             x = max(r, min(self.CANVAS_W - r, event.x))
             y = max(r, min(self.CANVAS_H - r, event.y))
             

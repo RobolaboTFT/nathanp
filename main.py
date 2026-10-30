@@ -42,8 +42,11 @@ class SwarmOrchestrator:
             robots_config=self.config.get("robots", {})
         )
         
-        self.vision = VisionTracker()
-        self.ui = DashboardUI(self.root, self.swarm_states)
+        # Shared coordinate frame (16:9 like the camera): robot positions, targets and video use it
+        frame_cfg = self.config.get("frame", {"width": 640, "height": 360})
+        frame_size = (frame_cfg["width"], frame_cfg["height"])
+        self.vision = VisionTracker(display_width=frame_size[0], display_height=frame_size[1])
+        self.ui = DashboardUI(self.root, self.swarm_states, frame_size)
         
         self.is_recording_pictures = False
         self.snapshot_requested = False  # save only the next frame
@@ -131,7 +134,8 @@ class SwarmOrchestrator:
             robot_lines = ",\n".join(f"    {json.dumps(mac)}: {json.dumps(info)}" for mac, info in robots.items())
             network = json.dumps(self.config.get("network", {}), indent=2).replace("\n", "\n  ")
             with open("config.json", "w") as f:
-                f.write(f'{{\n  "network": {network},\n  "robots": {{\n{robot_lines}\n  }}\n}}\n')
+                frame = json.dumps(self.config.get("frame", {"width": 640, "height": 360}))
+                f.write(f'{{\n  "network": {network},\n  "frame": {frame},\n  "robots": {{\n{robot_lines}\n  }}\n}}\n')
         except Exception as e:
             logger.error(f"Failed to save config.json: {e}")
 

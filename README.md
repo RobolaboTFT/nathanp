@@ -89,7 +89,7 @@ project/
 *   **MQTT Broker IP:** Set in `config.json` for the dashboard. Must be manually updated in `simulation.py` (`MQTT_BROKER`) and the Arduino sketch (`mqtt_server`).
 
 ### Internal Parameters (Do Not Change)
-*   **Display Dimensions:** The dashboard and vision system normalize all coordinates to a 480x320 grid. Altering this will break the positional mapping sent to the robots.
+*   **Coordinate Frame:** `config.json` → `"frame": {"width": 640, "height": 360}`. The vision tracker, the dashboard (video, where a click sets the selected robot's target, plus the Shape and Hungarian canvases) and the simulator all use this single 16:9 frame (same ratio as the camera, same scale on both axes: 1 unit = 2 camera px at 1280x720). Changing it changes the units sent to the robots, so the position gains (`Kp3`, `Kd3`), `max_speed` and the firmware's `JUMP_MARGIN` / `MIN_MOVE` must be retuned.
 *   **Control States:** Hardcoded mapping (0=DIRECTION, 1=ORIENTATION, 2=POSITION, 3=STOP) used across Python and Arduino.
 
 ## Running the Project
@@ -140,7 +140,7 @@ All standard communication occurs under the `NemoX/` prefix.
 | `Kp3`, `Kd3` | Dash -> Robot | Float | PD gains for the Position/Distance loop. |
 | `state` | Dash -> Robot | Integer | Sets control mode: 0 (Dir), 1 (Ori), 2 (Pos), 3 (Stop). |
 | `level` | Dash -> Robot | Float | Overall power multiplier (0.0 to 1.0). |
-| `desired_x_pos`, `desired_y_pos` | Dash -> Robot | Float | Target map coordinates (Scaled to 480x320). |
+| `desired_x_pos`, `desired_y_pos` | Dash -> Robot | Float | Target map coordinates (in the `config.json` frame, 640x360 by default). |
 | `x_pos`, `y_pos` | Dash -> Robot | Float | Current position measured by the Vision Tracker. |
 | `measured_orientation` | Robot -> Dash | Float | Telemetry: Raw compass heading (0-360). |
 | `M1`, `M2`, `M3` | Robot -> Dash | Float | Telemetry: Current servo pulse commands (0-180). |
@@ -166,7 +166,7 @@ The simulator (`simulation.py`) replicates the physical robot's behavior mathema
 *   **`SwarmOrchestrator` (`main.py`):** The primary entry point. It creates instances of the UI, Vision, and MQTT manager. It acts as the routing layer using callbacks (e.g., routing `vision.on_robot_detected` to `mqtt.publish`).
 *   **`MQTTManager` (`network/mqtt_manager.py`):** Wraps `paho-mqtt` in a background thread. Manages the `Swarm/Hello` handshake protocol and triggers the `on_telemetry_received` callback.
 *   **`DashboardUI` (`ui/dashboard.py`):** A passive Tkinter view. It contains no business logic. User interactions trigger callbacks like `self.on_command(robot_id, param, value)` which the orchestrator handles.
-*   **`VisionTracker` (`vision/tracker.py`):** Wraps OpenCV and Ultralytics. Grabs frames, runs the `best5.pt` model, scales bounding boxes to the 480x320 UI grid, and fires callbacks with the annotated image and robot coordinates.
+*   **`VisionTracker` (`vision/tracker.py`):** Wraps OpenCV and Ultralytics. Grabs frames, runs the `best5.pt` model, scales bounding boxes to the shared coordinate frame (640x360 by default, without distortion), and fires callbacks with the annotated image and robot coordinates.
 
 ## Typical Development Workflows
 *   **Modify Robot Behavior:** Edit the state machine inside `loop()` in `MQTT_Async_Nemo_...ino`. To test safely without hardware, mirror your changes into the `update_PID()` method in `simulation.py` and run the simulation.
@@ -183,7 +183,7 @@ The simulator (`simulation.py`) replicates the physical robot's behavior mathema
 | **Robot shows as "Unassigned"** | Handshake timing issue. The robot booted before the dashboard was listening. | Ensure `main.py` is running and connected to MQTT *before* powering on the physical robot. Reset the robot if necessary. |
 | **Simulator connects but doesn't move** | Simulator uses `localhost`, but dashboard uses a different IP. | Ensure `MQTT_BROKER` in `simulation.py` matches the IP typed into the dashboard UI. |
 | **Robots drive erratically / wrong direction** | Incorrect compass calibration. | Update the bounding arrays in `config.json` for the specific robot's MAC address. |
-| **Vision tracking places robots in wrong spot on map** | Camera resolution scaling mismatch. | Verify the webcam output matches the expected resolution; `tracker.py` scales based on raw frame size vs `display_width` (480). |
+| **Vision tracking places robots in wrong spot on map** | Camera resolution scaling mismatch. | Verify the webcam output matches the expected resolution; `tracker.py` scales based on raw frame size vs `display_width` / `display_height` (the `config.json` frame). |
 | **Motors do not stop when dashboard closes** | MQTT disconnect timeout. | The Arduino has a 1-second timeout. Wait 1 second, and it will force `state = 3` (STOP). |
 
 ## Development Guidelines
@@ -195,7 +195,7 @@ The simulator (`simulation.py`) replicates the physical robot's behavior mathema
 *   **Current implementation:** The Arduino `Swarm/Hello` handshake only triggers once upon MQTT connection. There is no retry loop if the dashboard misses the message.
 *   **Current implementation:** `simulation.py` is hardcoded to simulate only `Nemo1`. It cannot simulate a full multi-robot swarm.
 *   **Current implementation:** The ESP32 WiFi credentials (`ssid` and `password`) are hardcoded into the firmware, requiring a recompile to change networks.
-*   **Current implementation:** The simulator artificially scales its coordinates back to the 480x320 UI space to bypass the camera, which creates a slight scaling abstraction.
+*   **Current implementation:** The simulator artificially scales its coordinates back to the `config.json` frame to bypass the camera, which creates a slight scaling abstraction.
 
 ## Future Improvements
 *   **Potential improvement:** Implement a retry mechanism in the Arduino code to request initialization data periodically if `robotName` remains "Unassigned".

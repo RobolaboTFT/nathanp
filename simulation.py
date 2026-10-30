@@ -1,12 +1,21 @@
 import pygame
 import math
 import sys
+import json
 import paho.mqtt.client as mqtt
 
 # --- Visual variables ---
 POOL_COLOR = (176, 226, 255)
 ROBOT_RADIUS = 25
-WIDTH, HEIGHT = 800, 600
+WIDTH, HEIGHT = 960, 540  # 16:9 like the camera
+
+# --- Coordinate frame shared with the dashboard (config.json "frame") ---
+try:
+    with open("config.json", "r") as f:
+        _frame = json.load(f).get("frame", {})
+except Exception:
+    _frame = {}
+FRAME_W, FRAME_H = _frame.get("width", 640), _frame.get("height", 360)
 FPS = 60
 
 # --- Colors matching the UI (Nemo 1 to 5) ---
@@ -296,7 +305,7 @@ def handle_collisions(robots_dict):
 robots = {
     i: RobotPhysique(
         robot_id=i,
-        start_x=130 + (i - 1) * 135,  # Initial horizontal spacing
+        start_x=WIDTH * (2 * i - 1) / 10,  # Initial horizontal spacing
         start_y=HEIGHT // 2,
         color=ROBOT_COLORS[i]
     )
@@ -328,9 +337,9 @@ def on_message(client, userdata, msg):
                         target_robot.level = val / 100.0
                     # --- TARGET COORDINATES SCALE CORRECTION ---
                     elif param == "desired_x_pos":
-                        target_robot.desired_x_pos = val * (WIDTH / 480.0)
+                        target_robot.desired_x_pos = val * (WIDTH / FRAME_W)
                     elif param == "desired_y_pos":
-                        target_robot.desired_y_pos = val * (HEIGHT / 320.0)
+                        target_robot.desired_y_pos = val * (HEIGHT / FRAME_H)
                     else:
                         setattr(target_robot, param, val)
                         
@@ -408,8 +417,8 @@ def main():
                     client.publish(f"{prefix}/computed_direction", r.computed_direction)
 
                     # Bypassing vision module
-                    client.publish(f"{prefix}/x_pos", r.x * 480 / WIDTH)
-                    client.publish(f"{prefix}/y_pos", r.y * 320 / HEIGHT)
+                    client.publish(f"{prefix}/x_pos", r.x * FRAME_W / WIDTH)
+                    client.publish(f"{prefix}/y_pos", r.y * FRAME_H / HEIGHT)
 
             last_pub_time = current_time
 
