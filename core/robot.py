@@ -40,6 +40,10 @@ class RobotState:
     calib_progress: float = 0.0
     calib_status: str = ""
 
+    # time.time() of the last telemetry message / camera detection (0 = never)
+    last_telemetry: float = 0.0
+    last_detection: float = 0.0
+
     def update_parameter(self, param_name: str, value: float) -> None:
         """
         Updates the parameters of the robot with a safeguard

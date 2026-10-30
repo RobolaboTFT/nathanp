@@ -47,9 +47,10 @@ class MQTTManager:
             logger.info("MQTT connection successfully established")
             # Allows to initizalize the robot with the handshake 
             self.client.subscribe("Swarm/Hello")
-            # Hardcoded for a 5 robots swarm
-            for i in range(1, 6):
-                self.client.subscribe(f"Nemo{i}/#")
+            # One subscription per robot listed in config.json (Nemo1..Nemo5 if none is listed)
+            names = {info["id"] for info in self.robots_config.values() if "id" in info} or {f"Nemo{i}" for i in range(1, 6)}
+            for name in sorted(names):
+                self.client.subscribe(f"{name}/#")
         else:
             logger.error(f"MQTT connection error, code: {rc}")
         

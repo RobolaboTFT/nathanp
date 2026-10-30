@@ -1,21 +1,44 @@
 import tkinter as tk
 from tkinter import ttk  # Import ttk for the Notebook (tabs)
 from tkinter import messagebox
-import platform
+import tkinter.font as tkfont
 import queue
 from PIL import Image, ImageTk
 import numpy as np
 import math
+import time
 from typing import Dict, Callable, Optional, Tuple
 
 from core.robot import RobotState, ControlState
 
 # Typography: one family, three sizes. Values use the platform monospace font so digits stay aligned.
-FONT_TITLE = ("Helvetica", 18, "bold")
-FONT_SECTION = ("Helvetica", 13, "bold")
-FONT_LABEL = ("Helvetica", 11, "bold")
-FONT_TEXT = ("Helvetica", 11)
+FONT_TITLE = ("Helvetica", 20, "bold")
+FONT_SECTION = ("Helvetica", 15, "bold")
+FONT_LABEL = ("Helvetica", 13, "bold")
+FONT_TEXT = ("Helvetica", 13)
+FONT_VALUE_SIZE = 13
 FONT_VALUE = "TkFixedFont"
+
+# One color per robot, used everywhere: header cards, video overlay and Formation tab.
+# (fill, readable text color on it); robots beyond the list reuse it from the start.
+ROBOT_PALETTE = [("yellow", "black"), ("tan2", "black"), ("red", "white"), ("blue", "white"), ("gray35", "white"),
+                 ("green3", "black"), ("magenta3", "white"), ("cyan3", "black"), ("orange", "black"), ("purple3", "white")]
+
+
+def robot_color(r_id: int) -> str:
+    return ROBOT_PALETTE[(r_id - 1) % len(ROBOT_PALETTE)][0]
+
+
+def robot_text_color(r_id: int) -> str:
+    return ROBOT_PALETTE[(r_id - 1) % len(ROBOT_PALETTE)][1]
+
+MODE_COLORS = {ControlState.DIRECTION: "#1565c0", ControlState.ORIENTATION: "#6a1b9a",
+               ControlState.POSITION: "#2e7d32", ControlState.STOP: "#616161",
+               ControlState.CALIBRATE: "#e65100"}
+
+# Freshness thresholds (s). Robots publish telemetry every 50 ms, the camera runs at video rate.
+FRESH_S = 1.0
+STALE_S = 5.0
 
 class DashboardUI:
     """
@@ -27,12 +50,16 @@ class DashboardUI:
         self.root.title("NEMO Project Dashboard")
         self.swarm_states = swarm_states
         
-        # macOS adaptation
-        if platform.system() == 'Darwin':
-            self.root.tk.call('tk', 'scaling', 2.0)
+        # Tk's own scaling is used (no forced factor), so the point sizes above are real macOS sizes
+        tkfont.nametofont(FONT_VALUE).configure(size=FONT_VALUE_SIZE)
         
-        self.selected_robot_id = tk.IntVar(value=1)
+        # Robots come from the state dict built by main.py (from config.json): no fixed count of 5
+        self.robot_ids = sorted(swarm_states)
+        self.n_robots = len(self.robot_ids)
+        self.selected_robot_id = tk.IntVar(value=self.robot_ids[0])
         self.dragged_shape_id = None  # Replaces selected_shape_id for drag-and-drop
+        self._last_rot_sent: Optional[int] = None    # last values sent by the sliders
+        self._last_level_sent: Optional[int] = None
         self.pic_on = False
         self.photo = None  
         self.connected = False
@@ -55,9 +82,11 @@ class DashboardUI:
         self.on_window_close: Optional[Callable[[], None]] = None
 
         # --- Hungarian shape assignment ---
-        self.on_optimized_shape_request: Optional[Callable[[list], None]] = None
+        # Returns {robot_id: target_index} once robots are assigned, or None on error
+        self.on_optimized_shape_request: Optional[Callable[[list], Optional[Dict[int, int]]]] = None
         self.hungarian_targets: list[Tuple[float, float]] = []
-        self.hungarian_ui_elements: list[int] = []       
+        self.hungarian_marks: list[Dict[str, int]] = []  # canvas items per target: two cross lines and a label
+        self.hungarian_assignment: Dict[int, int] = {}   # robot_id -> target index, empty until sent
         
         self._build_ui()
         self._load_pid_values()
@@ -67,16 +96,31 @@ class DashboardUI:
     # INTERFACE BUILDING
     # ==========================================
     
+    def _setup_styles(self):
+        """Fonts for ttk widgets, which take them from styles rather than from a font option."""
+        style = ttk.Style(self.root)
+        style.configure("Title.TLabelframe.Label", font=FONT_TITLE)
+        style.configure("Section.TLabelframe.Label", font=FONT_SECTION)
+        style.configure("Bold.TCheckbutton", font=FONT_LABEL)
+        style.configure("Stop.TButton", font=FONT_LABEL, foreground="#c62828")
+
     def _build_ui(self):
         """Builds the entire main grid along with the tab system."""
+        # ttk widgets get the native look (aqua on macOS). Elements that need a background color
+        # (robot cards, mode badges, STOP ALL, status bar) stay tk.Label: aqua ignores colors on ttk widgets.
+        self._setup_styles()
+
         # Header, visible from every tab: robot selection and swarm-wide emergency stop
         frame_header = tk.Frame(self.root, padx=10, pady=6)
         frame_header.pack(side=tk.TOP, fill=tk.X)
-        tk.Label(frame_header, text="Selected robot:", font=FONT_SECTION).pack(side=tk.LEFT, padx=(0, 5))
-        for i in range(1, 6):
-            tk.Radiobutton(frame_header, text=f"Nemo {i}", font=FONT_TEXT, variable=self.selected_robot_id, value=i,
-                           command=self._on_robot_switch).pack(side=tk.LEFT, padx=8)
-        # A Label rather than a Button: macOS ignores background colors on tk.Button
+        # Cards wrap after 5 per row so a larger swarm does not push the window past the screen edge
+        frame_cards = tk.Frame(frame_header)
+        frame_cards.pack(side=tk.LEFT)
+        self.robot_cards = {}
+        for k, i in enumerate(self.robot_ids):
+            self._build_robot_card(frame_cards, i, row=k // 5, column=k % 5)
+        self._refresh_card_selection()
+        # A Label rather than a Button: macOS ignores background colors on buttons
         btn_stop_all = tk.Label(frame_header, text="STOP ALL  (Space)", font=FONT_SECTION, bg="#c62828", fg="white",
                                 padx=18, pady=8, cursor="hand2")
         btn_stop_all.pack(side=tk.RIGHT)
@@ -95,7 +139,7 @@ class DashboardUI:
         self.notebook.pack(expand=True, fill='both')
 
         # --- TAB 1: Main Dashboard ---
-        self.tab_main = tk.Frame(self.notebook)
+        self.tab_main = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_main, text="Main Dashboard")
 
         # Robot panel and video side by side at the top, Swarm panel below on the left, sized to its content
@@ -103,13 +147,13 @@ class DashboardUI:
         self.tab_main.grid_columnconfigure(0, weight=1)
         self.tab_main.grid_columnconfigure(1, weight=1)
 
-        self.frame_robot = tk.LabelFrame(self.tab_main, text="Robot Nemo 1", borderwidth=2, relief=tk.GROOVE, font=FONT_TITLE)
+        self.frame_robot = ttk.Labelframe(self.tab_main, text="Robot Nemo 1", style="Title.TLabelframe", padding=5)
         self.frame_robot.grid(row=0, column=0, sticky="nw", padx=10, pady=10)
 
-        self.frame_vis = tk.LabelFrame(self.tab_main, text="Video & Targeting", borderwidth=2, relief=tk.GROOVE, font=FONT_TITLE)
+        self.frame_vis = ttk.Labelframe(self.tab_main, text="Video & Targeting", style="Title.TLabelframe", padding=5)
         self.frame_vis.grid(row=0, column=1, sticky="nw", padx=(0, 10), pady=10)
 
-        self.frame_comm = tk.LabelFrame(self.tab_main, text="Swarm", borderwidth=2, relief=tk.GROOVE, font=FONT_TITLE)
+        self.frame_comm = ttk.Labelframe(self.tab_main, text="Swarm", style="Title.TLabelframe", padding=5)
         self.frame_comm.grid(row=1, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 10))
 
         self._build_comm_panel()
@@ -117,131 +161,184 @@ class DashboardUI:
         self._build_visualization_panel()
 
         # --- TAB 2: Formation ---
-        self.tab_extra = tk.Frame(self.notebook)
+        self.tab_extra = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_extra, text="Formation")
-        
+
         # Build panels in extra tab
         self._build_extra_panels()
 
         self.root.protocol("WM_DELETE_WINDOW", self._handle_close)
 
+    def _build_robot_card(self, parent: tk.Widget, r_id: int, row: int, column: int):
+        """A clickable card per robot: color, name, mode, camera and telemetry freshness."""
+        # The outer frame's background is the border: it changes color when the robot is selected
+        border = tk.Frame(parent, padx=2, pady=2, cursor="hand2")
+        border.grid(row=row, column=column, padx=(0, 8), pady=2, sticky="w")
+        card = tk.Frame(border, padx=8, pady=4)
+        card.pack()
+
+        top = tk.Frame(card)
+        top.pack(side=tk.TOP, anchor="w")
+        dot = tk.Canvas(top, width=14, height=14, highlightthickness=0)
+        dot.create_oval(1, 1, 13, 13, fill=robot_color(r_id), outline="black")
+        dot.pack(side=tk.LEFT, padx=(0, 5))
+        tk.Label(top, text=f"Nemo {r_id}", font=FONT_LABEL).pack(side=tk.LEFT)
+        mode = tk.Label(top, text="", font=FONT_LABEL, fg="white", padx=4, width=8)
+        mode.pack(side=tk.LEFT, padx=(6, 0))
+
+        bottom = tk.Frame(card)
+        bottom.pack(side=tk.TOP, anchor="w")
+        cam = tk.Label(bottom, text="", font=FONT_TEXT)
+        cam.pack(side=tk.LEFT)
+        data = tk.Label(bottom, text="", font=FONT_TEXT)
+        data.pack(side=tk.LEFT, padx=(8, 0))
+
+        self.robot_cards[r_id] = {"border": border, "mode": mode, "cam": cam, "data": data}
+        for w in (border, card, top, dot, bottom, cam, data, mode) + tuple(top.winfo_children()):
+            w.bind("<Button-1>", lambda e, i=r_id: self._select_robot(i))
+
     def _build_comm_panel(self):
         """Builds the MQTT connection area."""
         # MQTT Panel
-        frame_mqtt = tk.LabelFrame(self.frame_comm, text="MQTT Connection", font=FONT_SECTION)
+        frame_mqtt = ttk.Labelframe(self.frame_comm, text="MQTT Connection", style="Section.TLabelframe", padding=5)
         frame_mqtt.pack(side=tk.LEFT, padx=10, pady=10)
-        
+
         # Everything on one line so the panel stays short and the Connect button is never squeezed out
         self.val_ip = tk.StringVar(value="localhost")
         self.val_port = tk.StringVar(value="1883")
-        tk.Label(frame_mqtt, text="Broker IP:", font=FONT_TEXT).pack(side=tk.LEFT, padx=(5, 2), pady=8)
-        tk.Entry(frame_mqtt, textvariable=self.val_ip, width=16).pack(side=tk.LEFT)
-        tk.Label(frame_mqtt, text="Port:", font=FONT_TEXT).pack(side=tk.LEFT, padx=(10, 2))
-        tk.Entry(frame_mqtt, textvariable=self.val_port, width=6).pack(side=tk.LEFT)
+        ttk.Label(frame_mqtt, text="Broker IP:", font=FONT_TEXT).pack(side=tk.LEFT, padx=(5, 2), pady=4)
+        ttk.Entry(frame_mqtt, textvariable=self.val_ip, width=16).pack(side=tk.LEFT)
+        ttk.Label(frame_mqtt, text="Port:", font=FONT_TEXT).pack(side=tk.LEFT, padx=(10, 2))
+        ttk.Entry(frame_mqtt, textvariable=self.val_port, width=6).pack(side=tk.LEFT)
 
-        tk.Button(frame_mqtt, text="Connect", command=self._trigger_connect).pack(side=tk.LEFT, padx=10)
-        self.lbl_conn = tk.Label(frame_mqtt, text="", font=FONT_LABEL, anchor="w", width=30)
+        ttk.Button(frame_mqtt, text="Connect", command=self._trigger_connect).pack(side=tk.LEFT, padx=10)
+        self.lbl_conn = ttk.Label(frame_mqtt, text="", font=FONT_LABEL, anchor="w", width=30)
         self.lbl_conn.pack(side=tk.LEFT, padx=(0, 5))
 
     def _build_extra_panels(self):
         """Builds the Shape panels inside the Formation tab."""
         # Swarm Shape
-        frame_swarm = tk.LabelFrame(self.tab_extra, text="Manual Shape (drag robots)", font=FONT_SECTION)
+        frame_swarm = ttk.Labelframe(self.tab_extra, text="Manual Shape (drag robots)", style="Section.TLabelframe", padding=5)
         frame_swarm.pack(side=tk.LEFT, anchor="nw", padx=20, pady=20)
-        
+
         # Same dimensiosn as main canvas
-        self.canvas_shape = tk.Canvas(frame_swarm, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1', cursor="hand2")
+        self.canvas_shape = tk.Canvas(frame_swarm, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1',
+                                      cursor="hand2", highlightthickness=0)
         self.canvas_shape.pack(side=tk.TOP)
-        
+
         # Drag & Drop bindings
         self.canvas_shape.bind("<ButtonPress-1>", self._on_shape_press)
         self.canvas_shape.bind("<B1-Motion>", self._on_shape_drag)
         self.canvas_shape.bind("<ButtonRelease-1>", self._on_shape_release)
-        
+
+        # Live robot positions as hollow rings, created first so the draggable discs stay on top
+        self.shape_live = self._create_live_markers(self.canvas_shape)
+
         self.shapes_ui = {}
-        colors = ["yellow", "tan2", "red", "blue", "gray35"]
         r = 12 # Radius
-        
-        for i in range(1, 6):
-            # Initial positioning
-            x_offset = self.CANVAS_W * (2 * i - 1) / 10
+
+        for k, i in enumerate(self.robot_ids):
+            # Initial positioning: spread evenly on one line
+            x_offset = self.CANVAS_W * (2 * k + 1) / (2 * self.n_robots)
             y_offset = self.CANVAS_H // 2
-            
-            # Adaptive text color for readability
-            text_color = "white" if colors[i-1] in ["blue", "gray35", "red"] else "black"
 
             # Circle creation (oval)
             oval_id = self.canvas_shape.create_oval(
-                x_offset - r, y_offset - r, 
-                x_offset + r, y_offset + r, 
-                fill=colors[i-1], outline="black"
+                x_offset - r, y_offset - r,
+                x_offset + r, y_offset + r,
+                fill=robot_color(i), outline="black"
             )
             # Number creation
             text_id = self.canvas_shape.create_text(
-                x_offset, y_offset, 
-                text=str(i), font=FONT_LABEL, fill=text_color
+                x_offset, y_offset,
+                text=str(i), font=FONT_LABEL, fill=robot_text_color(i)
             )
-            
+
             # Store IDs
             self.shapes_ui[i] = {"oval": oval_id, "text": text_id}
 
-        tk.Button(frame_swarm, text="Send Shape", command=self._send_swarm_shape).pack(side=tk.TOP, pady=10)
+        ttk.Label(frame_swarm, text="Rings show where the robots are now.", font=FONT_TEXT,
+                  foreground="gray40").pack(side=tk.TOP, pady=(5, 0))
+        ttk.Button(frame_swarm, text="Send Shape", command=self._send_swarm_shape).pack(side=tk.TOP, pady=10)
 
         # Shape Hungarian Panel
-        frame_hungarian = tk.LabelFrame(self.tab_extra, text="Optimized Shape (click 5 targets, right-click to move)", font=FONT_SECTION)
+        frame_hungarian = ttk.Labelframe(self.tab_extra, text=f"Optimized Shape (click {self.n_robots} targets, right-click to move)",
+                                         style="Section.TLabelframe", padding=5)
         frame_hungarian.pack(side=tk.LEFT, anchor="nw", padx=20, pady=20)
-        
-        self.canvas_hungarian = tk.Canvas(frame_hungarian, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1', cursor="tcross")
+
+        self.canvas_hungarian = tk.Canvas(frame_hungarian, width=self.CANVAS_W, height=self.CANVAS_H, background='LightSkyBlue1',
+                                          cursor="tcross", highlightthickness=0)
         self.canvas_hungarian.pack(side=tk.TOP)
-        
+        # Live robot positions, plus a dashed line to the assigned target once the shape is sent
+        self.hungarian_live = self._create_live_markers(self.canvas_hungarian)
+
         # Bind left click to add targets and right click to move whole formation
         self.canvas_hungarian.bind("<Button-1>", self._on_hungarian_click)
         self.canvas_hungarian.bind("<Button-3>", self._on_hungarian_right_click)
         self.canvas_hungarian.bind("<Button-2>", self._on_hungarian_right_click)
-        
+
+        ttk.Label(frame_hungarian, text="Rings show where the robots are now; after sending, each line goes to the robot's target.",
+                  font=FONT_TEXT, foreground="gray40", wraplength=self.CANVAS_W).pack(side=tk.TOP, pady=(5, 0))
+
         # Buttons container for Clear and Send
-        frame_h_btns = tk.Frame(frame_hungarian)
+        frame_h_btns = ttk.Frame(frame_hungarian)
         frame_h_btns.pack(side=tk.TOP, pady=10)
-        
-        self.lbl_hungarian_count = tk.Label(frame_h_btns, text="", font=FONT_LABEL, width=12)
+
+        self.lbl_hungarian_count = ttk.Label(frame_h_btns, text="", font=FONT_LABEL, width=12)
         self.lbl_hungarian_count.pack(side=tk.LEFT, padx=5)
-        tk.Button(frame_h_btns, text="Clear Targets", command=self._clear_hungarian_targets).pack(side=tk.LEFT, padx=5)
-        self.btn_send_hungarian = tk.Button(frame_h_btns, text="Send Optimized Shape", command=self._send_hungarian_shape)
+        ttk.Button(frame_h_btns, text="Clear Targets", command=self._clear_hungarian_targets).pack(side=tk.LEFT, padx=5)
+        self.btn_send_hungarian = ttk.Button(frame_h_btns, text="Send Optimized Shape", command=self._send_hungarian_shape)
         self.btn_send_hungarian.pack(side=tk.LEFT, padx=5)
         self._update_hungarian_count()
 
+    def _create_live_markers(self, canvas: tk.Canvas) -> Dict[int, Dict[str, int]]:
+        """Hidden ring + number (+ line to a target) per robot, moved by _refresh_live_markers."""
+        markers = {}
+        for i in self.robot_ids:
+            markers[i] = {
+                "line": canvas.create_line(0, 0, 0, 0, fill=robot_color(i), width=2, dash=(6, 4), state=tk.HIDDEN),
+                "ring": canvas.create_oval(0, 0, 0, 0, outline=robot_color(i), width=3, state=tk.HIDDEN),
+                "label": canvas.create_text(0, 0, text=str(i), font=FONT_LABEL, fill="gray30", state=tk.HIDDEN),
+            }
+        return markers
+
     def _build_robot_control_panel(self):
-        frame_ctrl = tk.LabelFrame(self.frame_robot, text="Robot Control", font=FONT_SECTION)
+        frame_ctrl = ttk.Labelframe(self.frame_robot, text="Robot Control", style="Section.TLabelframe", padding=5)
         frame_ctrl.pack(side=tk.LEFT, fill=tk.Y, padx=10)
 
         # Current control mode of the selected robot (some controls switch it implicitly)
-        frame_mode = tk.Frame(frame_ctrl)
+        frame_mode = ttk.Frame(frame_ctrl)
         frame_mode.pack(side=tk.TOP, pady=(5, 0))
-        tk.Label(frame_mode, text="Mode:", font=FONT_LABEL).pack(side=tk.LEFT)
+        ttk.Label(frame_mode, text="Mode:", font=FONT_LABEL).pack(side=tk.LEFT)
         self.lbl_mode = tk.Label(frame_mode, text="", font=FONT_LABEL, fg="white", padx=8, pady=2, width=11)
         self.lbl_mode.pack(side=tk.LEFT, padx=5)
 
         # Layout container for Compass (Left) and Level Slider (Right)
-        frame_compass_level = tk.Frame(frame_ctrl)
+        frame_compass_level = ttk.Frame(frame_ctrl)
         frame_compass_level.pack(side=tk.TOP, pady=5, fill=tk.X)
 
-        # Level slider
-        frame_level = tk.Frame(frame_compass_level)
+        # Level slider: a classic tk.Scale, because aqua draws a vertical ttk.Scale running from 100 down to 0
+        # with its thumb stuck at the top. Its own value display is off: the label underneath shows it.
+        frame_level = ttk.Frame(frame_compass_level)
         frame_level.pack(side=tk.RIGHT, padx=10)
-        tk.Label(frame_level, text="Level value:", font=FONT_LABEL).pack(side=tk.TOP)
+        ttk.Label(frame_level, text="Level value:", font=FONT_LABEL).pack(side=tk.TOP)
         self.level_var = tk.IntVar()
-        self.scale_level = tk.Scale(frame_level, from_=100, to=0, resolution=1, orient=tk.VERTICAL, 
-                                    length=self.CIRC_SIZE, variable=self.level_var, command=self._on_level_change)
-        self.scale_level.pack(side=tk.TOP)
-        self.scale_level.bind("<Button-1>", self._on_level_click)
+        self.scale_level = tk.Scale(frame_level, from_=100, to=0, resolution=1, orient=tk.VERTICAL, length=self.CIRC_SIZE,
+                                    showvalue=0, highlightthickness=0, variable=self.level_var, command=self._on_level_change)
+        self.scale_level.pack(side=tk.TOP, pady=(5, 0))
+        self._make_slider_follow_mouse(self.scale_level)
+        self.lbl_level_value = ttk.Label(frame_level, text="0", font=FONT_VALUE)
+        self.lbl_level_value.pack(side=tk.TOP)
 
         # Compass (direction control)
-        frame_compass = tk.Frame(frame_compass_level)
+        frame_compass = ttk.Frame(frame_compass_level)
         frame_compass.pack(side=tk.LEFT, padx=10)
-        tk.Label(frame_compass, text="Direction control:", font=FONT_LABEL).pack(side=tk.TOP)
-        self.canvas_circ = tk.Canvas(frame_compass, width=self.CIRC_SIZE, height=self.CIRC_SIZE, bg="white")
+        # Each mode's title is drawn in the mode's color and marked "▶" while that mode is active
+        self.mode_titles = {}
+        self._add_mode_title(frame_compass, ControlState.DIRECTION, "Direction control:")
+        self.canvas_circ = tk.Canvas(frame_compass, width=self.CIRC_SIZE, height=self.CIRC_SIZE, bg="white", highlightthickness=0)
         self.canvas_circ.pack(pady=5)
-        self.canvas_circ.create_oval(self.CIRC_CENTER - self.CIRC_RADIUS, self.CIRC_CENTER - self.CIRC_RADIUS, 
+        self.canvas_circ.create_oval(self.CIRC_CENTER - self.CIRC_RADIUS, self.CIRC_CENTER - self.CIRC_RADIUS,
                                      self.CIRC_CENTER + self.CIRC_RADIUS, self.CIRC_CENTER + self.CIRC_RADIUS, outline="black")
         self.needle = self.canvas_circ.create_line(self.CIRC_CENTER, self.CIRC_CENTER, self.CIRC_CENTER + self.CIRC_RADIUS, self.CIRC_CENTER, width=3, fill="red")
         self.needle_text = self.canvas_circ.create_text(self.CIRC_CENTER, self.CIRC_CENTER, text="0°", font=FONT_VALUE, fill="black")
@@ -250,88 +347,151 @@ class DashboardUI:
 
         # Orientation
         self.rot_var = tk.DoubleVar()
-        tk.Label(frame_ctrl, text="Orientation control (°):", font=FONT_LABEL).pack()
-        self.scale_rot = tk.Scale(frame_ctrl, variable=self.rot_var, from_=0, to=360, orient=tk.HORIZONTAL, length=self.CIRC_SIZE, command=self._on_orientation_change)
-        self.scale_rot.pack()
-        self.scale_rot.bind("<Button-1>", self._on_rot_click)
-        
-        # Cap Control (desired_orientation)
-        frame_cap = tk.Frame(frame_ctrl)
-        frame_cap.pack(side=tk.TOP, pady=10)
-        tk.Label(frame_cap, text="Cap control (°):", font=FONT_LABEL).pack(side=tk.LEFT, padx=(10, 0))
-        self.cap_var = tk.StringVar(value="0")
-        tk.Spinbox(frame_cap, from_=0, to=360, increment=1, textvariable=self.cap_var, width=8).pack(side=tk.LEFT, padx=10)
-        tk.Button(frame_cap, text="OK", command=self._on_cap_change).pack(side=tk.LEFT)
-        
-        # Stop
-        tk.Button(frame_ctrl, text="STOP", command=self._trigger_stop, 
-                  highlightbackground='red', fg='red', font=FONT_LABEL).pack(pady=10)
+        self._add_mode_title(frame_ctrl, ControlState.ORIENTATION, "Orientation control (°):")
+        frame_rot = ttk.Frame(frame_ctrl)
+        frame_rot.pack(side=tk.TOP)
+        self.scale_rot = ttk.Scale(frame_rot, variable=self.rot_var, from_=0, to=360, orient=tk.HORIZONTAL,
+                                   length=self.CIRC_SIZE, command=self._on_orientation_change)
+        self.scale_rot.pack(side=tk.LEFT)
+        self._make_slider_follow_mouse(self.scale_rot)
+        self.lbl_rot_value = ttk.Label(frame_rot, text="0°", font=FONT_VALUE, width=5, anchor="e")
+        self.lbl_rot_value.pack(side=tk.LEFT, padx=(5, 0))
 
-        # Compass auto-calibration
-        tk.Button(frame_ctrl, text="Calibrate compass", command=self._trigger_calibration).pack()
-        self.lbl_calib = tk.Label(frame_ctrl, text="", font=FONT_TEXT)
+        # Cap Control (desired_orientation)
+        frame_cap = ttk.Frame(frame_ctrl)
+        frame_cap.pack(side=tk.TOP, pady=10)
+        ttk.Label(frame_cap, text="Cap control (°):", font=FONT_LABEL).pack(side=tk.LEFT, padx=(10, 0))
+        self.cap_var = tk.StringVar(value="0")
+        ttk.Spinbox(frame_cap, from_=0, to=360, increment=1, textvariable=self.cap_var, width=6).pack(side=tk.LEFT, padx=10)
+        ttk.Button(frame_cap, text="OK", width=3, command=self._on_cap_change).pack(side=tk.LEFT)
+
+        # Position mode has no widget here: it is driven by clicking on the video
+        self._add_mode_title(frame_ctrl, ControlState.POSITION, "Position control: click on the video")
+
+        # Stop and compass auto-calibration
+        frame_actions = ttk.Frame(frame_ctrl)
+        frame_actions.pack(side=tk.TOP, pady=(10, 0))
+        ttk.Button(frame_actions, text="STOP", style="Stop.TButton", command=self._trigger_stop).pack(side=tk.LEFT, padx=5)
+        ttk.Button(frame_actions, text="Calibrate compass", command=self._trigger_calibration).pack(side=tk.LEFT, padx=5)
+        self.lbl_calib = ttk.Label(frame_ctrl, text="", font=FONT_TEXT)
         self.lbl_calib.pack(pady=(0, 10))
 
-        # PIDs
-        frame_pid_info = tk.Frame(self.frame_robot)
+        # Right column: telemetry, then PID tuning (collapsed by default)
+        frame_pid_info = ttk.Frame(self.frame_robot)
         frame_pid_info.pack(side=tk.LEFT, padx=10, fill=tk.Y)
+
+        # Telemetry: measured value next to the setpoint the robot is currently chasing
+        frame_info = ttk.Labelframe(frame_pid_info, text="Telemetry", style="Section.TLabelframe", padding=5)
+        frame_info.pack(side=tk.TOP, fill=tk.X)
+
+        for col, title in ((1, "Measured"), (2, "Setpoint")):
+            ttk.Label(frame_info, text=title, font=FONT_LABEL, foreground="gray40", anchor="e").grid(row=0, column=col, sticky="e", padx=(12, 0))
+        self.info_values = {}
+        self.info_setpoints = {}
+        rows = [("compass", "Compass", "°"), ("dir", "Direction", "°"), ("pos", "Position", "px"),
+                ("m1", "Motor M1", ""), ("m2", "Motor M2", ""), ("m3", "Motor M3", "")]
+        for i, (key, name, unit) in enumerate(rows, start=1):
+            ttk.Label(frame_info, text=name, font=FONT_TEXT, anchor="w").grid(row=i, column=0, sticky="w", padx=(8, 0))
+            value = ttk.Label(frame_info, text="—", font=FONT_VALUE, anchor="e")
+            value.grid(row=i, column=1, sticky="e", padx=(12, 0))
+            setpoint = ttk.Label(frame_info, text="", font=FONT_VALUE, anchor="e", foreground="gray40")
+            setpoint.grid(row=i, column=2, sticky="e", padx=(12, 0))
+            ttk.Label(frame_info, text=unit, font=FONT_TEXT, anchor="w", width=2).grid(row=i, column=3, sticky="w", padx=(2, 8))
+            self.info_values[key] = value
+            self.info_setpoints[key] = setpoint
 
         # When checked, PID and Level values are sent to every robot
         self.apply_all_var = tk.BooleanVar(value=False)
-        tk.Checkbutton(frame_pid_info, text="Apply PID & Level to all robots", variable=self.apply_all_var,
-                       font=FONT_LABEL).pack(side=tk.TOP, pady=(0, 5))
+        ttk.Checkbutton(frame_pid_info, text="Apply PID & Level to all robots", variable=self.apply_all_var,
+                        style="Bold.TCheckbutton").pack(side=tk.TOP, anchor="w", pady=(10, 5))
 
-        frame_pid = tk.LabelFrame(frame_pid_info, text="PID Controller", font=FONT_SECTION)
-        frame_pid.pack(side=tk.TOP)
-        
+        # PID gains are rarely changed: hidden behind a clickable header
+        self.lbl_pid_toggle = ttk.Label(frame_pid_info, text="", font=FONT_SECTION, cursor="hand2", anchor="w")
+        self.lbl_pid_toggle.pack(side=tk.TOP, fill=tk.X)
+        self.lbl_pid_toggle.bind("<Button-1>", lambda e: self._toggle_pid_panel())
+        self.frame_pid = ttk.Frame(frame_pid_info, relief=tk.GROOVE, borderwidth=2, padding=5)
+        self.pid_visible = False
+
         self.pid_vars = {}
-        self._build_pid_row(frame_pid, "Orientation loop", ["Kp1", "Ki1", "Kd1"])
-        self._build_pid_row(frame_pid, "Direction loop", ["Kp2", "Ki2", "Kd2"])
-        self._build_pid_row(frame_pid, "Position loop", ["Kp3", "Kd3"])
+        self._build_pid_row(self.frame_pid, "Orientation loop", ["Kp1", "Ki1", "Kd1"])
+        self._build_pid_row(self.frame_pid, "Direction loop", ["Kp2", "Ki2", "Kd2"])
+        self._build_pid_row(self.frame_pid, "Position loop", ["Kp3", "Kd3"])
+        self._update_pid_toggle_label()
 
-        # Telemetry, as a "name | value | unit" grid so values line up
-        frame_info = tk.LabelFrame(frame_pid_info, text="Telemetry", font=FONT_SECTION)
-        frame_info.pack(side=tk.TOP, pady=10, fill=tk.X)
-        frame_info.grid_columnconfigure(1, weight=1)
+    def _add_mode_title(self, parent: tk.Widget, mode: ControlState, text: str):
+        label = ttk.Label(parent, text=text, font=FONT_LABEL, foreground=MODE_COLORS[mode])
+        label.pack(side=tk.TOP)
+        self.mode_titles[mode] = (label, text)
 
-        self.info_values = {}
-        rows = [("m1", "Motor M1", ""), ("m2", "Motor M2", ""), ("m3", "Motor M3", ""),
-                ("compass", "Compass", "°"), ("dir", "Computed direction", "°"), ("pos", "Position", "px")]
-        for i, (key, name, unit) in enumerate(rows):
-            tk.Label(frame_info, text=name, font=FONT_TEXT, anchor="w").grid(row=i, column=0, sticky="w", padx=(8, 12))
-            value = tk.Label(frame_info, text="—", font=FONT_VALUE, anchor="e")
-            value.grid(row=i, column=1, sticky="e")
-            tk.Label(frame_info, text=unit, font=FONT_TEXT, anchor="w", width=2).grid(row=i, column=2, sticky="w", padx=(2, 8))
-            self.info_values[key] = value
+    def _make_slider_follow_mouse(self, scale):
+        """A click in a slider's trough only moves one step (0 -> 1 -> 2...), for tk.Scale and ttk.Scale.
+        Instead, clicking or dragging anywhere on the slider sets the value under the mouse."""
+        def follow(event):
+            # Same as the global click handler, which "break" below would otherwise skip
+            self.root.focus_set()
+            # Tcl's "get x y" converts a pixel position to a value (tk.Scale's Python get() takes no position)
+            scale.set(float(scale.tk.call(str(scale), "get", event.x, event.y)))  # set() also runs the command
+            return "break"
+        scale.bind("<Button-1>", follow)
+        scale.bind("<B1-Motion>", follow)
+
+    def _toggle_pid_panel(self):
+        self.pid_visible = not self.pid_visible
+        if self.pid_visible:
+            self.frame_pid.pack(side=tk.TOP, fill=tk.X, after=self.lbl_pid_toggle)
+        else:
+            self.frame_pid.pack_forget()
+        self._update_pid_toggle_label()
+
+    def _update_pid_toggle_label(self):
+        arrow = "▾" if self.pid_visible else "▸"
+        self.lbl_pid_toggle.config(text=f"{arrow} Advanced tuning (PID)")
 
     def _build_pid_row(self, parent: tk.Widget, title: str, params: list):
         """Generates a PID settings row."""
-        tk.Label(parent, text=title, font=FONT_LABEL).pack(side=tk.TOP, pady=(10, 0))
-        row = tk.Frame(parent)
-        row.pack(side=tk.TOP)
+        # OK sits next to the title: native buttons are wide and would push the window past the screen edge
+        header = ttk.Frame(parent)
+        header.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        ttk.Label(header, text=title, font=FONT_LABEL).pack(side=tk.LEFT)
+        ttk.Button(header, text="OK", width=3, command=lambda p=params: self._send_pids(p)).pack(side=tk.RIGHT)
+        row = ttk.Frame(parent)
+        row.pack(side=tk.TOP, anchor="w")
         for param in params:
-            tk.Label(row, text=param, font=FONT_TEXT).pack(side=tk.LEFT, padx=(4, 0))
+            ttk.Label(row, text=param, font=FONT_TEXT).pack(side=tk.LEFT, padx=(2, 0))
             var = tk.StringVar(value="0")
             self.pid_vars[param] = var
-            tk.Spinbox(row, from_=0, to=1000, increment=0.01, textvariable=var, width=7, font=FONT_VALUE).pack(side=tk.LEFT)
-        tk.Button(row, text="OK", command=lambda p=params: self._send_pids(p)).pack(side=tk.LEFT, padx=5)
+            ttk.Spinbox(row, from_=0, to=1000, increment=0.01, textvariable=var, width=5, font=FONT_VALUE).pack(side=tk.LEFT)
 
     def _build_visualization_panel(self):
         """Builds the video display, which is also the targeting area (click = target)."""
         # Video canvas: same frame as the robot positions, so a click is a target on the video
-        self.canvas_video = tk.Canvas(self.frame_vis, width=self.CANVAS_W, height=self.CANVAS_H, bg="black", cursor="tcross")
+        self.canvas_video = tk.Canvas(self.frame_vis, width=self.CANVAS_W, height=self.CANVAS_H, bg="black",
+                                      cursor="tcross", highlightthickness=0)
         self.canvas_video.pack(pady=5)
         self.img_id = self.canvas_video.create_image(self.CANVAS_W//2, self.CANVAS_H//2, anchor=tk.CENTER)
-        # Created after the image so it is drawn on top of the video
-        self.target_ui = self.canvas_video.create_oval(0, 0, 0, 0, outline="red", width=2)
+        # Overlay per robot, created after the image so it is drawn on top of the video:
+        # a dashed line to its target, the target cross, a halo when selected, and a numbered dot
+        self.overlay = {}
+        for i in self.robot_ids:
+            color = robot_color(i)
+            self.overlay[i] = {
+                "line": self.canvas_video.create_line(0, 0, 0, 0, fill=color, width=2, dash=(6, 4)),
+                "target": self.canvas_video.create_line(0, 0, 0, 0, fill=color, width=3),
+                "target2": self.canvas_video.create_line(0, 0, 0, 0, fill=color, width=3),
+                "halo": self.canvas_video.create_oval(0, 0, 0, 0, outline="white", width=2),
+                "dot": self.canvas_video.create_oval(0, 0, 0, 0, fill=color, outline="black", width=1),
+                "label": self.canvas_video.create_text(0, 0, text=str(i), font=FONT_LABEL, fill=robot_text_color(i)),
+            }
+            for item in self.overlay[i].values():
+                self.canvas_video.itemconfig(item, state=tk.HIDDEN)
         self.canvas_video.bind("<Button-1>", self._on_video_click)
-        frame_pic = tk.Frame(self.frame_vis)
+        frame_pic = ttk.Frame(self.frame_vis)
         frame_pic.pack()
-        tk.Button(frame_pic, text="Record pictures", command=self._toggle_picture).pack(side=tk.LEFT)
-        self.lbl_pic = tk.Label(frame_pic, text="", font=FONT_LABEL, width=14)
+        ttk.Button(frame_pic, text="Record pictures", command=self._toggle_picture).pack(side=tk.LEFT)
+        self.lbl_pic = ttk.Label(frame_pic, text="", font=FONT_LABEL, width=14)
         self.lbl_pic.pack(side=tk.LEFT, padx=5)
         self._update_picture_label()
-        tk.Button(frame_pic, text="Snapshot", command=self._take_snapshot).pack(side=tk.LEFT)
+        ttk.Button(frame_pic, text="Snapshot", command=self._take_snapshot).pack(side=tk.LEFT)
 
     # ==========================================
     # PRIVATE METHODS (inputs)
@@ -374,7 +534,7 @@ class DashboardUI:
 
     def _trigger_stop_all(self):
         if self.on_command:
-            for r_id in range(1, 6):
+            for r_id in self.robot_ids:
                 self.on_command(r_id, "state", float(ControlState.STOP.value))
         self.show_status("STOP sent to all robots.", "warning")
 
@@ -394,7 +554,7 @@ class DashboardUI:
     def _target_robot_ids(self) -> list:
         """Robots that PID / Level settings apply to: all of them, or only the selected one."""
         if self.apply_all_var.get():
-            return list(range(1, 6))
+            return list(self.robot_ids)
         return [self.selected_robot_id.get()]
 
     def _send_pids(self, params: list):
@@ -416,19 +576,16 @@ class DashboardUI:
         self.show_status(f"{gains} sent to {target}.", "success")
 
     def _on_orientation_change(self, val):
+        # ttk.Scale reports fractional values: work in whole degrees and only send when the value changes
+        deg = int(round(float(val)))
+        self.lbl_rot_value.config(text=f"{deg}°")
+        if deg == self._last_rot_sent:
+            return
+        self._last_rot_sent = deg
         r_id = self.selected_robot_id.get()
         if self.on_command:
-            self.on_command(r_id, "desired_rotation", float(val))
+            self.on_command(r_id, "desired_rotation", float(deg))
             self.on_command(r_id, "state", float(ControlState.ORIENTATION.value))
-
-    def _on_rot_click(self, event):
-        length = self.scale_rot.winfo_width()
-        if length > 0:
-            ratio = event.x / length
-            val = ratio * 360
-            val = max(0, min(360, val))
-            self.rot_var.set(val)
-            self._on_orientation_change(val)
 
     def _on_cap_change(self):
         r_id = self.selected_robot_id.get()
@@ -442,18 +599,19 @@ class DashboardUI:
             self.show_status(f"Cap {cap_val:g}° sent to Nemo {r_id}.", "success")
 
     def _on_level_change(self, val):
+        # Same as the orientation slider: whole values, sent only when they change
+        level = int(round(float(val)))
+        self._show_level(level)
+        if level == self._last_level_sent:
+            return
+        self._last_level_sent = level
         if self.on_command:
             for r_id in self._target_robot_ids():
-                self.on_command(r_id, "level", float(val))
+                self.on_command(r_id, "level", float(level))
 
-    def _on_level_click(self, event):
-        length = self.scale_level.winfo_height()
-        if length > 0:
-            ratio = event.y / length
-            val = 100 - (ratio * 100)
-            val = max(0, min(100, int(val)))
-            self.level_var.set(val)
-            self._on_level_change(val)
+    def _show_level(self, level: int):
+        self.level_var.set(level)
+        self.lbl_level_value.config(text=str(level))
 
     def _on_circular_drag(self, event):
         dx = event.x - self.CIRC_CENTER
@@ -473,9 +631,7 @@ class DashboardUI:
 
     def _on_video_click(self, event):
         x, y = event.x, event.y
-        r = 16
-        self.canvas_video.coords(self.target_ui, x - r, y - r, x + r, y + r)
-        
+        # The target is drawn by the overlay from the robot's desired position
         r_id = self.selected_robot_id.get()
         if self.on_command:
             self.on_command(r_id, "desired_x_pos", float(x))
@@ -523,7 +679,7 @@ class DashboardUI:
 
     def _send_swarm_shape(self):
         if not self.on_command: return
-        for i in range(1, 6):
+        for i in self.robot_ids:
             coords = self.canvas_shape.coords(self.shapes_ui[i]["oval"])
             if coords:
                 
@@ -536,35 +692,40 @@ class DashboardUI:
         self.show_status("Manual shape sent to all robots.", "success")
 
     def _on_hungarian_click(self, event):
-        """Adds a generic target point on the Hungarian canvas (maximum 5)."""
-        if len(self.hungarian_targets) < 5:
+        """Adds a generic target point on the Hungarian canvas (one per robot at most)."""
+        if len(self.hungarian_targets) < self.n_robots:
             x, y = event.x, event.y
             self.hungarian_targets.append((x, y))
 
-            # Draw a black cross to mark the target
-            r = 6
-            l1 = self.canvas_hungarian.create_line(x - r, y - r, x + r, y + r, fill="black", width=2)
-            l2 = self.canvas_hungarian.create_line(x - r, y + r, x + r, y - r, fill="black", width=2)
-            self.hungarian_ui_elements.extend([l1, l2])
+            # A black cross marks a target until a robot is assigned to it
+            self.hungarian_marks.append({
+                "l1": self.canvas_hungarian.create_line(0, 0, 0, 0, width=3),
+                "l2": self.canvas_hungarian.create_line(0, 0, 0, 0, width=3),
+                "label": self.canvas_hungarian.create_text(0, 0, font=FONT_LABEL, fill="black", anchor="w"),
+            })
+            # The targets changed: the previous assignment no longer applies
+            self.hungarian_assignment = {}
+            self._redraw_hungarian_marks()
             self._update_hungarian_count()
         else:
-            self.show_status("5 targets already placed: right-click to move the formation, or Clear Targets.", "warning")
+            self.show_status(f"{self.n_robots} targets already placed: right-click to move the formation, or Clear Targets.", "warning")
 
     def _update_hungarian_count(self):
-        """Shows how many targets are placed; sending is only possible with exactly 5."""
+        """Shows how many targets are placed; sending needs exactly one target per robot."""
         n = len(self.hungarian_targets)
-        self.lbl_hungarian_count.config(text=f"{n}/5 targets", fg="#2e7d32" if n == 5 else "black")
-        self.btn_send_hungarian.config(state=tk.NORMAL if n == 5 else tk.DISABLED)
+        complete = n == self.n_robots
+        self.lbl_hungarian_count.config(text=f"{n}/{self.n_robots} targets", foreground="#2e7d32" if complete else "black")
+        self.btn_send_hungarian.config(state=tk.NORMAL if complete else tk.DISABLED)
 
     def _on_hungarian_right_click(self, event):
         """Translates the entire formation to a new center and sends it automatically."""
-        if len(self.hungarian_targets) != 5:
-            self.show_status(f"Place 5 targets before moving the formation ({len(self.hungarian_targets)}/5).", "error")
+        if len(self.hungarian_targets) != self.n_robots:
+            self.show_status(f"Place {self.n_robots} targets before moving the formation ({len(self.hungarian_targets)}/{self.n_robots}).", "error")
             return
 
         # 1. Calculate the current barycenter (center) of the formation
-        center_x = sum(t[0] for t in self.hungarian_targets) / 5.0
-        center_y = sum(t[1] for t in self.hungarian_targets) / 5.0
+        center_x = sum(t[0] for t in self.hungarian_targets) / self.n_robots
+        center_y = sum(t[1] for t in self.hungarian_targets) / self.n_robots
 
         # 2. Calculate the offset between the right-click and the old center
         dx = event.x - center_x
@@ -573,48 +734,74 @@ class DashboardUI:
         # 3. Apply the offset to all targets
         self.hungarian_targets = [(x + dx, y + dy) for x, y in self.hungarian_targets]
 
-        # 4. Visually update the crosses on the canvas
-        r = 6
-        for i, (x, y) in enumerate(self.hungarian_targets):
-            # Each target has 2 lines, stored sequentially in the list
-            l1 = self.hungarian_ui_elements[i * 2]
-            l2 = self.hungarian_ui_elements[i * 2 + 1]
-            self.canvas_hungarian.coords(l1, x - r, y - r, x + r, y + r)
-            self.canvas_hungarian.coords(l2, x - r, y + r, x + r, y - r)
-
-        # 5. Automatically send the updated shape to the robots
+        # 4. Automatically send the updated shape to the robots (this also redraws the crosses)
+        self.hungarian_assignment = {}
+        self._redraw_hungarian_marks()
         self._send_hungarian_shape()
+
+    def _redraw_hungarian_marks(self):
+        """Places the target crosses; once assigned, each takes its robot's color and number."""
+        robot_of = {t: r_id for r_id, t in self.hungarian_assignment.items()}
+        r = 7
+        for i, ((x, y), mark) in enumerate(zip(self.hungarian_targets, self.hungarian_marks)):
+            r_id = robot_of.get(i)
+            color = robot_color(r_id) if r_id else "black"
+            self.canvas_hungarian.coords(mark["l1"], x - r, y - r, x + r, y + r)
+            self.canvas_hungarian.coords(mark["l2"], x - r, y + r, x + r, y - r)
+            self.canvas_hungarian.itemconfig(mark["l1"], fill=color)
+            self.canvas_hungarian.itemconfig(mark["l2"], fill=color)
+            self.canvas_hungarian.coords(mark["label"], x + r + 3, y - r - 3)
+            self.canvas_hungarian.itemconfig(mark["label"], text=f"Nemo {r_id}" if r_id else "")
 
     def _clear_hungarian_targets(self):
         """Clears all placed targets from the canvas and memory."""
         self.hungarian_targets.clear()
-        for item in self.hungarian_ui_elements:
-            self.canvas_hungarian.delete(item)
-        self.hungarian_ui_elements.clear()
+        for mark in self.hungarian_marks:
+            for item in mark.values():
+                self.canvas_hungarian.delete(item)
+        self.hungarian_marks.clear()
+        self.hungarian_assignment = {}
         self._update_hungarian_count()
 
     def _send_hungarian_shape(self):
         """Scales the coordinates and sends them to the orchestrator."""
-        if len(self.hungarian_targets) != 5:
-            self.show_status(f"Place exactly 5 targets before sending ({len(self.hungarian_targets)}/5).", "error")
+        if len(self.hungarian_targets) != self.n_robots:
+            self.show_status(f"Place exactly {self.n_robots} targets before sending ({len(self.hungarian_targets)}/{self.n_robots}).", "error")
             return
 
         if not self.on_optimized_shape_request:
             return
 
-        # Send the list of 5 (x, y) tuples to main.py
-        self.on_optimized_shape_request(self.hungarian_targets)
-        self.show_status("Optimized shape sent to all robots.", "success")
+        # Send the list of (x, y) targets to main.py, which answers with the robot -> target assignment
+        assignment = self.on_optimized_shape_request(self.hungarian_targets)
+        if assignment is None:
+            self.show_status("Optimized shape not sent: robot / target count mismatch (see log).", "error")
+            return
+        self.hungarian_assignment = dict(assignment)
+        self._redraw_hungarian_marks()
+        self.show_status("Optimized shape sent to all robots: each target is labelled with its robot.", "success")
+
+    def _select_robot(self, r_id: int):
+        self.selected_robot_id.set(r_id)
+        self._on_robot_switch()
+
+    def _refresh_card_selection(self):
+        selected = self.selected_robot_id.get()
+        for r_id, card in self.robot_cards.items():
+            card["border"].config(bg="#1565c0" if r_id == selected else "gray80")
 
     def _on_robot_switch(self):
         """Updates the panel title when changing the robot."""
         r_id = self.selected_robot_id.get()
         self.frame_robot.config(text=f"Robot Nemo {r_id}")
+        self._refresh_card_selection()
+        self._last_rot_sent = None
         
         if r_id in self.swarm_states:
             state = self.swarm_states[r_id]
             if hasattr(state, 'level'):
-                self.level_var.set(state.level)
+                self._show_level(int(round(state.level)))
+                self._last_level_sent = None  # a new robot: the next move must be sent
             if hasattr(state, 'desired_orientation'):
                 self.cap_var.set(str(state.desired_orientation))
         self._load_pid_values()
@@ -636,9 +823,9 @@ class DashboardUI:
 
     def _update_picture_label(self):
         if self.pic_on:
-            self.lbl_pic.config(text="● Recording", fg="#c62828")
+            self.lbl_pic.config(text="● Recording", foreground="#c62828")
         else:
-            self.lbl_pic.config(text="Not recording", fg="gray40")
+            self.lbl_pic.config(text="Not recording", foreground="gray40")
 
     def _take_snapshot(self):
         """Saves a single picture."""
@@ -677,7 +864,7 @@ class DashboardUI:
             text, color = f"● Connected to {self.broker_label}", "#2e7d32"
         else:
             text, color = "● Disconnected", "#c62828"
-        self.lbl_conn.config(text=text, fg=color)
+        self.lbl_conn.config(text=text, foreground=color)
         # Only announce real transitions, not the initial state
         if self._shown_connected is not None:
             if self.connected:
@@ -687,10 +874,115 @@ class DashboardUI:
         self._shown_connected = self.connected
 
     def _refresh_mode_badge(self, state: ControlState):
-        colors = {ControlState.DIRECTION: "#1565c0", ControlState.ORIENTATION: "#6a1b9a",
-                  ControlState.POSITION: "#2e7d32", ControlState.STOP: "#616161",
-                  ControlState.CALIBRATE: "#e65100"}
-        self.lbl_mode.config(text=state.name, bg=colors.get(state, "#616161"))
+        self.lbl_mode.config(text=state.name, bg=MODE_COLORS.get(state, "#616161"))
+        for mode, (label, text) in self.mode_titles.items():
+            label.config(text=f"▶ {text}" if mode == state else text)
+
+    @staticmethod
+    def _age_text(timestamp: float, now: float) -> Tuple[str, str]:
+        """Text and color describing how old a timestamp is."""
+        if timestamp <= 0:
+            return "never", "gray50"
+        age = now - timestamp
+        if age < FRESH_S:
+            return "live", "#2e7d32"
+        return f"{age:.0f} s ago", "#e65100" if age < STALE_S else "#c62828"
+
+    def _refresh_cards(self, now: float):
+        for r_id, card in self.robot_cards.items():
+            state = self.swarm_states.get(r_id)
+            if state is None:
+                continue
+            card["mode"].config(text=state.state.name, bg=MODE_COLORS.get(state.state, "#616161"))
+            text, color = self._age_text(state.last_detection, now)
+            card["cam"].config(text=f"cam: {text}", fg=color)
+            text, color = self._age_text(state.last_telemetry, now)
+            card["data"].config(text=f"data: {text}", fg=color)
+
+    @staticmethod
+    def _is_seen(state: Optional[RobotState], now: float) -> bool:
+        """True if the robot has a recent camera position."""
+        # Without timestamps (e.g. no camera wired in), fall back to "has a position"
+        return state is not None and state.x_pos >= 0 and state.y_pos >= 0 and \
+            (state.last_detection == 0 or now - state.last_detection < STALE_S)
+
+    def _refresh_live_markers(self, canvas: tk.Canvas, markers: Dict[int, Dict[str, int]], now: float,
+                              line_to: Dict[int, Tuple[float, float]]):
+        """Moves the live position rings on a Formation canvas; line_to draws a line from a robot to a point."""
+        r = 14
+        for r_id, items in markers.items():
+            state = self.swarm_states.get(r_id)
+            seen = self._is_seen(state, now)
+            if seen:
+                x, y = state.x_pos, state.y_pos
+                canvas.coords(items["ring"], x - r, y - r, x + r, y + r)
+                canvas.coords(items["label"], x, y - r - 8)
+                if r_id in line_to:
+                    canvas.coords(items["line"], x, y, *line_to[r_id])
+            visible = tk.NORMAL if seen else tk.HIDDEN
+            canvas.itemconfig(items["ring"], state=visible)
+            canvas.itemconfig(items["label"], state=visible)
+            canvas.itemconfig(items["line"], state=tk.NORMAL if seen and r_id in line_to else tk.HIDDEN)
+
+    def _refresh_overlay(self, now: float):
+        """Moves each robot's dot, halo, target and line on the video."""
+        selected = self.selected_robot_id.get()
+        r, rt = 9, 8  # dot radius, target cross half-size
+        for r_id, items in self.overlay.items():
+            state = self.swarm_states.get(r_id)
+            seen = self._is_seen(state, now)
+            has_target = state is not None and state.state == ControlState.POSITION and \
+                state.desired_x_pos >= 0 and state.desired_y_pos >= 0
+
+            def show(item, visible):
+                self.canvas_video.itemconfig(items[item], state=tk.NORMAL if visible else tk.HIDDEN)
+
+            if seen:
+                x, y = state.x_pos, state.y_pos
+                self.canvas_video.coords(items["dot"], x - r, y - r, x + r, y + r)
+                self.canvas_video.coords(items["label"], x, y)
+                self.canvas_video.coords(items["halo"], x - r - 5, y - r - 5, x + r + 5, y + r + 5)
+            show("dot", seen)
+            show("label", seen)
+            show("halo", seen and r_id == selected)
+
+            if has_target:
+                tx, ty = state.desired_x_pos, state.desired_y_pos
+                self.canvas_video.coords(items["target"], tx - rt, ty - rt, tx + rt, ty + rt)
+                self.canvas_video.coords(items["target2"], tx - rt, ty + rt, tx + rt, ty - rt)
+                if seen:
+                    self.canvas_video.coords(items["line"], state.x_pos, state.y_pos, tx, ty)
+            show("target", has_target)
+            show("target2", has_target)
+            show("line", has_target and seen)
+
+    def _refresh_telemetry(self, state: RobotState):
+        self.info_values["m1"].config(text=f"{state.M1:.1f}")
+        self.info_values["m2"].config(text=f"{state.M2:.1f}")
+        self.info_values["m3"].config(text=f"{state.M3:.1f}")
+        self.info_values["compass"].config(text=f"{state.measured_orientation:.1f}")
+        # The firmware publishes computed_direction in radians (math convention, like the direction dial)
+        self.info_values["dir"].config(text=f"{math.degrees(state.computed_direction) % 360:.1f}")
+        # (-1, -1) means the robot is not detected by the camera
+        if state.x_pos < 0 or state.y_pos < 0:
+            self.info_values["pos"].config(text="—")
+        else:
+            self.info_values["pos"].config(text=f"({int(state.x_pos)}, {int(state.y_pos)})")
+
+        # Setpoints the firmware actually uses in each mode
+        mode = state.state
+        if mode == ControlState.ORIENTATION:
+            compass_sp = f"{state.desired_rotation:.1f}"
+        elif mode in (ControlState.DIRECTION, ControlState.POSITION):
+            compass_sp = f"{state.desired_orientation:.1f}"
+        else:
+            compass_sp = ""
+        self.info_setpoints["compass"].config(text=compass_sp)
+        self.info_setpoints["dir"].config(text=f"{state.desired_direction:.1f}" if mode == ControlState.DIRECTION else "")
+        if mode == ControlState.POSITION and state.desired_x_pos >= 0:
+            self.info_setpoints["pos"].config(text=f"({int(state.desired_x_pos)}, {int(state.desired_y_pos)})")
+        else:
+            self.info_setpoints["pos"].config(text="")
 
     def update_video_frame(self, rgb_frame: np.ndarray):
         try:
@@ -710,20 +1002,19 @@ class DashboardUI:
 
         self._refresh_connection_labels()
 
+        now = time.time()
+        self._refresh_cards(now)
+        self._refresh_overlay(now)
+        self._refresh_live_markers(self.canvas_shape, self.shape_live, now, {})
+        assigned_targets = {r_id: self.hungarian_targets[t] for r_id, t in self.hungarian_assignment.items()
+                            if t < len(self.hungarian_targets)}
+        self._refresh_live_markers(self.canvas_hungarian, self.hungarian_live, now, assigned_targets)
+
         r_id = self.selected_robot_id.get()
         if r_id in self.swarm_states:
             state = self.swarm_states[r_id]
             self._refresh_mode_badge(state.state)
-            self.info_values["m1"].config(text=f"{state.M1:.1f}")
-            self.info_values["m2"].config(text=f"{state.M2:.1f}")
-            self.info_values["m3"].config(text=f"{state.M3:.1f}")
-            self.info_values["compass"].config(text=f"{state.measured_orientation:.1f}")
-            self.info_values["dir"].config(text=f"{state.computed_direction:.1f}")
-            # (-1, -1) means the robot is not detected by the camera
-            if state.x_pos < 0 or state.y_pos < 0:
-                self.info_values["pos"].config(text="—")
-            else:
-                self.info_values["pos"].config(text=f"({int(state.x_pos)}, {int(state.y_pos)})")
+            self._refresh_telemetry(state)
             if state.calib_status:
                 self.lbl_calib.config(text=state.calib_status)
             elif state.state == ControlState.CALIBRATE:

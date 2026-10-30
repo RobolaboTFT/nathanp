@@ -30,7 +30,7 @@ class SwarmOrchestrator:
         self.config = self._load_config()
         
         # 1. Initialization : stagte of the swarm robots
-        self.swarm_states: Dict[int, RobotState] = {i: RobotState(robot_id=i) for i in range(1, 6)}
+        self.swarm_states: Dict[int, RobotState] = {i: RobotState(robot_id=i) for i in self._robot_ids_from_config()}
         
         # 2. Initialization of subsystems
         self.root = tk.Tk()
@@ -60,6 +60,15 @@ class SwarmOrchestrator:
 
         # 3. Wiring of events between subsystems (callbacks)
         self._wire_events()
+
+    def _robot_ids_from_config(self) -> list:
+        """Robot ids listed in config.json ("Nemo3" -> 3), or 1..5 when none is listed."""
+        ids = set()
+        for info in self.config.get("robots", {}).values():
+            name = str(info.get("id", ""))
+            if name.startswith("Nemo") and name[4:].isdigit():
+                ids.add(int(name[4:]))
+        return sorted(ids) or list(range(1, 6))
 
     def _load_config(self) -> Dict[str, Any]:
         """Charge le fichier de configuration avec une valeur par défaut sécurisée."""
@@ -99,6 +108,7 @@ class SwarmOrchestrator:
         """Receive info and update the local state."""
         if robot_id in self.swarm_states:
             self.swarm_states[robot_id].update_parameter(param, value)
+            self.swarm_states[robot_id].last_telemetry = time.time()
 
     def _handle_calibration_result(self, robot_id: int, payload: str):
         """A robot finished its compass auto-calibration. Save the new values in config.json.
@@ -158,6 +168,7 @@ class SwarmOrchestrator:
             # 1. Update the Python model
             self.swarm_states[robot_id].x_pos = x
             self.swarm_states[robot_id].y_pos = y
+            self.swarm_states[robot_id].last_detection = time.time()
             # 2. Send to the robot via MQTT for its own position control
             self.mqtt.publish(f"Nemo{robot_id}/x_pos", x)
             self.mqtt.publish(f"Nemo{robot_id}/y_pos", y)
@@ -178,6 +189,7 @@ class SwarmOrchestrator:
         """
         Calculates the optimal assignment of robots to targets to minimize total distance 
         (Hungarian Algorithm), then sends the positioning commands.
+        Returns {robot_id: target_index} so the UI can show who goes where, or None on error.
         """
         robot_ids = list(self.swarm_states.keys())
         n = len(robot_ids)
@@ -185,7 +197,7 @@ class SwarmOrchestrator:
         # Ensure we have the same number of targets and robots
         if len(targets) != n:
             logger.error(f"Target count ({len(targets)}) does not match robot count ({n}).")
-            return
+            return None
             
         # 1. Build the cost matrix (n x n)
         cost_matrix = np.zeros((n, n))
@@ -221,6 +233,8 @@ class SwarmOrchestrator:
             self.mqtt.publish(f"Nemo{r_id}/desired_x_pos", target_x)
             self.mqtt.publish(f"Nemo{r_id}/desired_y_pos", target_y)
             self.mqtt.publish(f"Nemo{r_id}/state", float(ControlState.POSITION.value))
+
+        return {robot_ids[i]: int(j) for i, j in zip(row_ind, col_ind)}
 
     def _handle_picture_toggle(self, is_recording: bool):
         """Activate or deactivate the picture recording mode."""
@@ -308,7 +322,7 @@ class SwarmOrchestrator:
         """Properly shutdown the application, stopping all the robots."""
         logger.info("Application shutdown requested...")
         try:
-            for i in range(1, 6):
+            for i in self.swarm_states:
                 self.mqtt.publish(f"Nemo{i}/state", float(ControlState.STOP.value))
         except Exception:
             pass
