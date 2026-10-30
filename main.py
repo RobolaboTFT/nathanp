@@ -47,7 +47,8 @@ class SwarmOrchestrator:
         frame_size = (frame_cfg["width"], frame_cfg["height"])
         self.vision = VisionTracker(display_width=frame_size[0], display_height=frame_size[1])
         self.ui = DashboardUI(self.root, self.swarm_states, frame_size)
-        
+        self.ui.set_broker(network_cfg["broker_ip"], network_cfg["broker_port"])
+
         self.is_recording_pictures = False
         self.snapshot_requested = False  # save only the next frame
         self.snapshot_saved = threading.Event()  # set once the requested frame is written
