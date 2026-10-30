@@ -48,6 +48,8 @@ class SwarmOrchestrator:
         self.vision = VisionTracker(display_width=frame_size[0], display_height=frame_size[1])
         self.ui = DashboardUI(self.root, self.swarm_states, frame_size)
         self.ui.set_broker(network_cfg["broker_ip"], network_cfg["broker_port"])
+        if self.simulation:
+            self.ui.set_position_source("sim")
 
         self.is_recording_pictures = False
         self.snapshot_requested = False  # save only the next frame
@@ -78,7 +80,7 @@ class SwarmOrchestrator:
                 return json.load(f)
         except Exception as e:
             logger.error(f"Impossible de charger config.json: {e}. Utilisation des paramètres par défaut.")
-            return {"network": {"broker_ip": "192.168.0.100", "broker_port": 1883}, "robots": {}}
+            return {"network": {"broker_ip": "localhost", "broker_port": 1883}, "robots": {}}
 
     def _wire_events(self):
         """Wires all the callbacks from different subsystems"""
@@ -104,11 +106,21 @@ class SwarmOrchestrator:
     # HANDLERS
     # ==========================================
 
+    # Topics only a robot (or the simulator) publishes. We subscribe to Nemo{i}/#, so our own commands
+    # (level, state, desired_*, gains...) come back here too and must not make a silent robot look alive.
+    ROBOT_TELEMETRY = {"measured_orientation", "M1", "M2", "M3", "computed_direction", "pos_rejected", "calib_progress"}
+
     def _handle_telemetry(self, robot_id: int, param: str, value: float):
         """Receive info and update the local state."""
         if robot_id in self.swarm_states:
-            self.swarm_states[robot_id].update_parameter(param, value)
-            self.swarm_states[robot_id].last_telemetry = time.time()
+            state = self.swarm_states[robot_id]
+            state.update_parameter(param, value)
+            if param in self.ROBOT_TELEMETRY:
+                state.last_telemetry = time.time()
+            # In simulation the simulator publishes x_pos / y_pos in place of the camera.
+            # (With the camera, these topics are only the echo of our own publications.)
+            elif self.simulation and param in ("x_pos", "y_pos"):
+                state.last_detection = time.time()
 
     def _handle_calibration_result(self, robot_id: int, payload: str):
         """A robot finished its compass auto-calibration. Save the new values in config.json.

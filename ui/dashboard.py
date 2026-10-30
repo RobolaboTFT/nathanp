@@ -40,6 +40,9 @@ MODE_COLORS = {ControlState.DIRECTION: "#1565c0", ControlState.ORIENTATION: "#6a
 FRESH_S = 1.0
 STALE_S = 5.0
 
+# Width (characters) of the telemetry value columns
+TELEMETRY_CHARS = 11
+
 class DashboardUI:
     """
     Tkinter interface. Does not handle any logic.
@@ -65,6 +68,7 @@ class DashboardUI:
         self.connected = False
         self._shown_connected: Optional[bool] = None  # Last state painted on the connection labels
         self.broker_label = "localhost:1883"
+        self.position_source = "cam"  # label of the position freshness on the robot cards
         self.video_queue = queue.Queue(maxsize=2)
         
         # Dimensions
@@ -373,7 +377,8 @@ class DashboardUI:
         frame_actions.pack(side=tk.TOP, pady=(10, 0))
         ttk.Button(frame_actions, text="STOP", style="Stop.TButton", command=self._trigger_stop).pack(side=tk.LEFT, padx=5)
         ttk.Button(frame_actions, text="Calibrate compass", command=self._trigger_calibration).pack(side=tk.LEFT, padx=5)
-        self.lbl_calib = ttk.Label(frame_ctrl, text="", font=FONT_TEXT)
+        # Wrapped so a long calibration message cannot widen the panel either
+        self.lbl_calib = ttk.Label(frame_ctrl, text="", font=FONT_TEXT, wraplength=self.CIRC_SIZE + 100, justify=tk.CENTER)
         self.lbl_calib.pack(pady=(0, 10))
 
         # Right column: telemetry, then PID tuning (collapsed by default)
@@ -392,9 +397,10 @@ class DashboardUI:
                 ("m1", "Motor M1", ""), ("m2", "Motor M2", ""), ("m3", "Motor M3", "")]
         for i, (key, name, unit) in enumerate(rows, start=1):
             ttk.Label(frame_info, text=name, font=FONT_TEXT, anchor="w").grid(row=i, column=0, sticky="w", padx=(8, 0))
-            value = ttk.Label(frame_info, text="—", font=FONT_VALUE, anchor="e")
+            # Fixed width (fits "(1280, 720)") so changing values never resize the panel and shift the video
+            value = ttk.Label(frame_info, text="—", font=FONT_VALUE, anchor="e", width=TELEMETRY_CHARS)
             value.grid(row=i, column=1, sticky="e", padx=(12, 0))
-            setpoint = ttk.Label(frame_info, text="", font=FONT_VALUE, anchor="e", foreground="gray40")
+            setpoint = ttk.Label(frame_info, text="", font=FONT_VALUE, anchor="e", foreground="gray40", width=TELEMETRY_CHARS)
             setpoint.grid(row=i, column=2, sticky="e", padx=(12, 0))
             ttk.Label(frame_info, text=unit, font=FONT_TEXT, anchor="w", width=2).grid(row=i, column=3, sticky="w", padx=(2, 8))
             self.info_values[key] = value
@@ -853,6 +859,10 @@ class DashboardUI:
         self.val_port.set(str(port))
         self.broker_label = f"{ip}:{port}"
 
+    def set_position_source(self, name: str):
+        """Name of the position source shown on the robot cards ("cam" by default, "sim" in simulation)."""
+        self.position_source = name
+
     def set_connection_status(self, is_connected: bool):
         # Called from the MQTT thread: only store the flag, the refresh loop repaints the labels
         self.connected = is_connected
@@ -895,7 +905,7 @@ class DashboardUI:
                 continue
             card["mode"].config(text=state.state.name, bg=MODE_COLORS.get(state.state, "#616161"))
             text, color = self._age_text(state.last_detection, now)
-            card["cam"].config(text=f"cam: {text}", fg=color)
+            card["cam"].config(text=f"{self.position_source}: {text}", fg=color)
             text, color = self._age_text(state.last_telemetry, now)
             card["data"].config(text=f"data: {text}", fg=color)
 
