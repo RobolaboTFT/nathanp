@@ -2,34 +2,60 @@ import pygame
 import math
 import sys
 import json
+from collections import deque
 import paho.mqtt.client as mqtt
+
+from core.robot import robot_ids_from_config
 
 # --- Visual variables ---
 POOL_COLOR = (176, 226, 255)
 ROBOT_RADIUS = 25
 WIDTH, HEIGHT = 960, 540  # 16:9 like the camera
 
-# --- Coordinate frame shared with the dashboard (config.json "frame") ---
+# --- Obstacle: a vertical wall across the middle of the pool, with a gap in its center ---
+WALL_COLOR = (90, 90, 100)
+WALL_THICKNESS = 20   # px
+WALL_GAP = 150        # px, height of the opening (a robot is 2 * ROBOT_RADIUS = 50 px wide)
+_wall_x = (WIDTH - WALL_THICKNESS) // 2
+_gap_top = (HEIGHT - WALL_GAP) // 2
+WALLS = [
+    pygame.Rect(_wall_x, 0, WALL_THICKNESS, _gap_top),                                # upper part
+    pygame.Rect(_wall_x, _gap_top + WALL_GAP, WALL_THICKNESS, HEIGHT - _gap_top - WALL_GAP),  # lower part
+]
+
+# --- Settings shared with the dashboard (config.json): frame, broker and robot list ---
 try:
     with open("config.json", "r") as f:
-        _frame = json.load(f).get("frame", {})
+        _config = json.load(f)
 except Exception:
-    _frame = {}
+    _config = {}
+_frame = _config.get("frame", {})
 FRAME_W, FRAME_H = _frame.get("width", 640), _frame.get("height", 360)
+ROBOT_IDS = robot_ids_from_config(_config)
 FPS = 60
 
-# --- Colors matching the UI (Nemo 1 to 5) ---
-ROBOT_COLORS = {
-    1: (255, 235, 59),  # Nemo 1 : Yellow
-    2: (238, 154, 73),  # Nemo 2 : Tan2
-    3: (244, 67, 54),   # Nemo 3 : Red
-    4: (33, 150, 243),  # Nemo 4 : Blue
-    5: (89, 89, 89)     # Nemo 5 : Gray
-}
+# --- Colors matching the UI palette (Nemo 1, 2, 3...), reused from the start beyond 10 robots ---
+ROBOT_PALETTE = [
+    (255, 235, 59),   # Yellow
+    (238, 154, 73),   # Tan2
+    (244, 67, 54),    # Red
+    (33, 150, 243),   # Blue
+    (89, 89, 89),     # Gray
+    (0, 205, 0),      # Green3
+    (205, 0, 205),    # Magenta3
+    (0, 205, 205),    # Cyan3
+    (255, 165, 0),    # Orange
+    (125, 38, 205),   # Purple3
+]
 
-# --- MQTT variables ---
-MQTT_BROKER = "localhost" 
-MQTT_PORT = 1883
+
+def robot_color(r_id):
+    return ROBOT_PALETTE[(r_id - 1) % len(ROBOT_PALETTE)]
+
+# --- MQTT variables (same broker as the dashboard) ---
+_network = _config.get("network", {})
+MQTT_BROKER = _network.get("broker_ip", "localhost")
+MQTT_PORT = _network.get("broker_port", 1883)
 
 class RobotPhysique:
     def __init__(self, robot_id, start_x, start_y, color):
@@ -277,6 +303,116 @@ class RobotPhysique:
         surface.blit(txt, (self.x - txt.get_width() // 2, self.y - txt.get_height() // 2))
 
 
+def handle_walls(robots_dict):
+    """Keeps active robots out of the walls (like the pool edges)."""
+    for r in robots_dict.values():
+        if r.is_active:
+            push_out_of_walls(r)
+
+
+def push_out_of_walls(r):
+    """Pushes a robot back to the surface of any wall it overlaps
+    and cancels the part of its speed that goes into the wall."""
+    for wall in WALLS:
+        # Closest point of the wall to the robot center
+        cx = min(max(r.x, wall.left), wall.right)
+        cy = min(max(r.y, wall.top), wall.bottom)
+        dx, dy = r.x - cx, r.y - cy
+        dist = math.hypot(dx, dy)
+        if dist >= ROBOT_RADIUS:
+            continue
+        if dist > 0:
+            nx, ny = dx / dist, dy / dist          # outward normal (screen coordinates)
+            push = ROBOT_RADIUS - dist
+        else:
+            # Center inside the wall (dropped there by hand): leave by the nearest face
+            exits = [(r.x - wall.left, -1, 0), (wall.right - r.x, 1, 0),
+                     (r.y - wall.top, 0, -1), (wall.bottom - r.y, 0, 1)]
+            depth, nx, ny = min(exits)
+            push = depth + ROBOT_RADIUS
+        r.x += nx * push
+        r.y += ny * push
+        # Speed in screen coordinates is (vx, -vy): Pygame's y axis points down
+        into = r.vx * nx - r.vy * ny
+        if into < 0:
+            r.vx -= into * nx
+            r.vy += into * ny
+
+
+class HandDrag:
+    """Lets the mouse pick a robot up and move it, like a hand in the pool.
+    The robot's controller keeps running (its motors still react), only its motion is imposed.
+    On release it keeps part of the hand's speed, then the water viscosity slows it down."""
+    THROW_WINDOW_MS = 100   # hand speed measured over the last 100 ms of movement
+    THROW_FACTOR = 0.5      # share of the hand speed given to the robot on release
+    MAX_THROW = 300.0       # px/s
+
+    def __init__(self):
+        self.robot = None
+        self.offset = (0.0, 0.0)  # keeps the grab point under the cursor (no jump to the center)
+        self.pos = (0, 0)
+        self.trail = deque()
+
+    def grab(self, robots_dict, pos):
+        """Picks up the active robot under the cursor, if any. Returns True when one was grabbed."""
+        under = [(math.hypot(r.x - pos[0], r.y - pos[1]), r) for r in robots_dict.values() if r.is_active]
+        under = [(d, r) for d, r in under if d <= ROBOT_RADIUS]
+        if not under:
+            return False
+        self.robot = min(under, key=lambda t: t[0])[1]
+        self.offset = (self.robot.x - pos[0], self.robot.y - pos[1])
+        self.trail.clear()
+        self.move(pos)
+        return True
+
+    def move(self, pos):
+        if self.robot is None:
+            return
+        self.pos = pos
+        now = pygame.time.get_ticks()
+        self.trail.append((now, pos))
+        while len(self.trail) > 1 and now - self.trail[0][0] > self.THROW_WINDOW_MS:
+            self.trail.popleft()
+
+    def hold(self):
+        """Called every frame after physics and collisions: brings the held robot under the cursor.
+        It travels there in small steps, each checked against the walls, so the hand cannot
+        pull it through a wall (it slides along it instead)."""
+        r = self.robot
+        if r is None:
+            return
+        tx = min(max(self.pos[0] + self.offset[0], ROBOT_RADIUS), WIDTH - ROBOT_RADIUS)
+        ty = min(max(self.pos[1] + self.offset[1], ROBOT_RADIUS), HEIGHT - ROBOT_RADIUS)
+        step = ROBOT_RADIUS / 2  # shorter than a wall is thick: no step can jump over one
+        for _ in range(int(math.hypot(WIDTH, HEIGHT) / step) + 1):
+            dx, dy = tx - r.x, ty - r.y
+            dist = math.hypot(dx, dy)
+            if dist < 0.5:
+                break
+            k = min(1.0, step / dist)
+            r.x += dx * k
+            r.y += dy * k
+            push_out_of_walls(r)  # when blocked, the robot stays against the wall (or slides along it)
+        r.vx = r.vy = 0.0
+
+    def release(self, pos):
+        r = self.robot
+        if r is None:
+            return
+        self.move(pos)
+        self.hold()
+        (t0, (x0, y0)), (t1, (x1, y1)) = self.trail[0], self.trail[-1]
+        if t1 > t0:
+            dt = (t1 - t0) / 1000.0
+            vx = (x1 - x0) / dt * self.THROW_FACTOR
+            vy = -(y1 - y0) / dt * self.THROW_FACTOR  # robot vy points up (Pygame y points down)
+            speed = math.hypot(vx, vy)
+            if speed > self.MAX_THROW:
+                vx, vy = vx * self.MAX_THROW / speed, vy * self.MAX_THROW / speed
+            r.vx, r.vy = vx, vy
+        self.robot = None
+
+
 def handle_collisions(robots_dict):
     """Separates active robots to prevent overlapping upon contact."""
     # Filter to keep only active robots
@@ -301,22 +437,22 @@ def handle_collisions(robots_dict):
                 r2.y += ny * overlap
 
 
-# --- Instantiation of the 5 robots ---
+# --- Instantiation of the robots listed in config.json ---
 robots = {
     i: RobotPhysique(
         robot_id=i,
-        start_x=WIDTH * (2 * i - 1) / 10,  # Initial horizontal spacing
+        start_x=WIDTH * (2 * k + 1) / (2 * len(ROBOT_IDS)),  # Spread evenly on one line
         start_y=HEIGHT // 2,
-        color=ROBOT_COLORS[i]
+        color=robot_color(i)
     )
-    for i in range(1, 6)
+    for k, i in enumerate(ROBOT_IDS)
 }
 
 
 # --- MQTT Callbacks ---
 def on_connect(client, userdata, flags, rc):
     print(f"Connected to MQTT broker {MQTT_BROKER} with result code {rc}")
-    for i in range(1, 6):
+    for i in robots:
         client.subscribe(f"Nemo{i}/#")
 
 def on_message(client, userdata, msg):
@@ -355,7 +491,7 @@ def on_message(client, userdata, msg):
 def main():
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
-    pygame.display.set_caption("Nemo Simulator - 5 Robots")
+    pygame.display.set_caption(f"Nemo Simulator - {len(robots)} Robots")
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Arial", 16, bold=True)
 
@@ -372,10 +508,14 @@ def main():
     last_pub_time = 0
     running = True
     
-    # Create clickable zones (buttons) for each robot at the top left
+    # Create clickable zones (buttons) for each robot at the top left, wrapping when the row is full
     buttons = {}
-    for i in range(1, 6):
-        buttons[i] = pygame.Rect(10 + (i - 1) * 70, 10, 60, 30)
+    per_row = max(1, (WIDTH - 10) // 70)
+    for k, i in enumerate(robots):
+        buttons[i] = pygame.Rect(10 + (k % per_row) * 70, 10 + (k // per_row) * 40, 60, 30)
+
+    hand = HandDrag()
+    hint = font.render("Drag a robot to move it  |  R: reset positions", True, (60, 60, 60))
 
     while running:
         for event in pygame.event.get():
@@ -383,15 +523,21 @@ def main():
                 running = False
             elif event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_r:
+                    hand.robot = None
                     for r in robots.values():
                         r.reset_position()
-            # --- Click detection ---
-            elif event.type == pygame.MOUSEBUTTONDOWN:
-                if event.button == 1:  # Left click
-                    for r_id, rect in buttons.items():
-                        if rect.collidepoint(event.pos):
-                            # Toggle the robot state
-                            robots[r_id].is_active = not robots[r_id].is_active
+            # --- Click detection: robot buttons first, otherwise pick up the robot under the cursor ---
+            elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
+                clicked = [r_id for r_id, rect in buttons.items() if rect.collidepoint(event.pos)]
+                for r_id in clicked:
+                    # Toggle the robot state
+                    robots[r_id].is_active = not robots[r_id].is_active
+                if not clicked:
+                    hand.grab(robots, event.pos)
+            elif event.type == pygame.MOUSEMOTION:
+                hand.move(event.pos)
+            elif event.type == pygame.MOUSEBUTTONUP and event.button == 1:
+                hand.release(event.pos)
 
         # Simulation process
         dt = clock.tick(FPS) / 1000.0
@@ -401,8 +547,10 @@ def main():
                 r.update_PID(dt)
                 r.update_physics(dt)
 
-        # Collision management
+        # Collision management (a held robot pushes the others, then stays under the cursor)
         handle_collisions(robots)
+        hand.hold()
+        handle_walls(robots)  # last, so nothing (collision, hand) can leave a robot inside a wall
 
         # MQTT publish every 50ms
         current_time = pygame.time.get_ticks()
@@ -424,6 +572,8 @@ def main():
 
         # Rendering
         screen.fill(POOL_COLOR)
+        for wall in WALLS:
+            pygame.draw.rect(screen, WALL_COLOR, wall)
         
         # --- Draw active robots ---
         for r in robots.values():
@@ -442,6 +592,8 @@ def main():
             # Button text
             txt = font.render(f"R{r_id}", True, (0, 0, 0))
             screen.blit(txt, (rect.x + (rect.width - txt.get_width()) // 2, rect.y + (rect.height - txt.get_height()) // 2))
+
+        screen.blit(hint, (10, HEIGHT - hint.get_height() - 8))
 
         pygame.display.flip()
 

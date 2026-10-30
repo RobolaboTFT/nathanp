@@ -78,14 +78,14 @@ class MQTTManager:
         # 2. Compass auto-calibration result (text payload: "xo,yo,xs,ys" or "FAIL,<reason>")
         if topic.startswith("Nemo") and topic.endswith("/calib_result"):
             if self.on_calibration_result:
-                self.on_calibration_result(int(topic.split("/")[0][-1]), payload)
+                self.on_calibration_result(int(topic.split("/")[0][4:]), payload)
             return
 
         # 3. Reading telemetry
         try:
             parts = topic.split("/")
             if len(parts) == 2 and parts[0].startswith("Nemo"):
-                robot_id = int(parts[0][-1])
+                robot_id = int(parts[0][4:])
                 param_name = parts[1]
                 value = float(payload)
                 

@@ -12,7 +12,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np           
 from scipy.optimize import linear_sum_assignment  
 from typing import Dict, Any
-from core.robot import RobotState, ControlState
+from core.robot import RobotState, ControlState, robot_ids_from_config
 from network.mqtt_manager import MQTTManager
 from vision.tracker import VisionTracker
 from ui.dashboard import DashboardUI
@@ -30,7 +30,7 @@ class SwarmOrchestrator:
         self.config = self._load_config()
         
         # 1. Initialization : stagte of the swarm robots
-        self.swarm_states: Dict[int, RobotState] = {i: RobotState(robot_id=i) for i in self._robot_ids_from_config()}
+        self.swarm_states: Dict[int, RobotState] = {i: RobotState(robot_id=i) for i in robot_ids_from_config(self.config)}
         
         # 2. Initialization of subsystems
         self.root = tk.Tk()
@@ -62,15 +62,6 @@ class SwarmOrchestrator:
 
         # 3. Wiring of events between subsystems (callbacks)
         self._wire_events()
-
-    def _robot_ids_from_config(self) -> list:
-        """Robot ids listed in config.json ("Nemo3" -> 3), or 1..5 when none is listed."""
-        ids = set()
-        for info in self.config.get("robots", {}).values():
-            name = str(info.get("id", ""))
-            if name.startswith("Nemo") and name[4:].isdigit():
-                ids.add(int(name[4:]))
-        return sorted(ids) or list(range(1, 6))
 
     def _load_config(self) -> Dict[str, Any]:
         """Charge le fichier de configuration avec une valeur par défaut sécurisée."""
@@ -199,7 +190,7 @@ class SwarmOrchestrator:
 
     def _handle_optimized_shape_request(self, targets: list):
         """
-        Calculates the optimal assignment of robots to targets to minimize total distance 
+        Calculates the optimal assignment of robots to targets to minimize the sum of squared distances
         (Hungarian Algorithm), then sends the positioning commands.
         Returns {robot_id: target_index} so the UI can show who goes where, or None on error.
         """
@@ -221,9 +212,11 @@ class SwarmOrchestrator:
             ry = robot.y_pos if robot.y_pos != -1.0 else 0.0
             
             for j, (tx, ty) in enumerate(targets):
-                # Calculate Euclidean distance between robot i and target j
-                dist = math.hypot(rx - tx, ry - ty)
-                cost_matrix[i, j] = dist
+                # Squared distance, not distance: with plain distances, robots and targets in a line
+                # give every assignment almost the same total, and a robot at the back can be sent to a
+                # front target, driving through the others. Squared distances keep the robots' order
+                # (straight paths taken together do not run into each other) and shorten the longest trip.
+                cost_matrix[i, j] = (rx - tx) ** 2 + (ry - ty) ** 2
                 
         # 2. Solve the assignment problem using the Hungarian algorithm
         row_ind, col_ind = linear_sum_assignment(cost_matrix)

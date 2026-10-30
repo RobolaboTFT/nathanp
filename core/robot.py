@@ -53,3 +53,14 @@ class RobotState:
                 setattr(self, param_name, ControlState(int(value)))
             else:
                 setattr(self, param_name, value)
+
+
+def robot_ids_from_config(config: dict) -> list:
+    """Robot ids listed in config.json ("Nemo3" -> 3), or 1..5 when none is listed.
+    Shared by the dashboard and the simulator so both run the same swarm."""
+    ids = set()
+    for info in config.get("robots", {}).values():
+        name = str(info.get("id", ""))
+        if name.startswith("Nemo") and name[4:].isdigit():
+            ids.add(int(name[4:]))
+    return sorted(ids) or list(range(1, 6))
