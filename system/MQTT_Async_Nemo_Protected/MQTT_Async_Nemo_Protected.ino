@@ -39,7 +39,7 @@ float x_scale = 1, y_scale = 1;
 
 // AUTO-CALIBRATION (state 4): robot spins in place and records raw min/max
 unsigned long CALIB_DURATION_MS = 20000;   // overridable via <name>/calib_duration (seconds)
-float CALIB_SPIN = 20;                      // PWM offset from neutral 90, overridable via <name>/calib_spin
+float CALIB_SPIN = 7;                      // PWM offset from neutral 90, overridable via <name>/calib_spin
 const unsigned long CALIB_SETTLE_MS = 1500; // ignore samples while spinning up
 const float CALIB_MIN_SPAN = 500;
 unsigned long calib_start = 0;
