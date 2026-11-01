@@ -13,7 +13,7 @@ class VisionTracker:
     """
     def __init__(
         self, 
-        model_path: str = "best5.pt",
+        model_path: str = "best9.pt",
         camera_index: int = 0,
         capture_width: int = 1280,
         capture_height: int = 720,
