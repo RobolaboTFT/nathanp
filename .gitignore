@@ -9,3 +9,8 @@ __pycache__/
 # Local data / backups
 Pic/
 *.bak
+
+# Vision training: dataset and local tools are too big for the repository
+vision_training/data/
+vision_training/meeting/
+vision_training/tools/labelImg.exe
