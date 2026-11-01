@@ -20,7 +20,7 @@ RUNS_DIR = VISION_DIR / "runs"                  # training results
 HOLDOUT_DIR = VISION_DIR / "data" / "holdout"   # labeled pictures never used for training
 
 # Models
-PRELABEL_MODEL = MODELS_DIR / "best5.pt"        # used for pre-labeling
+PRELABEL_MODEL = MODELS_DIR / "best9.pt"        # used for pre-labeling
 BASE_MODEL = MODELS_DIR / "yolo11n.pt"          # starting point of best5
 
 # Training hyperparameters. best5/best7 used 40 epochs and batch 8, but best7's

@@ -19,9 +19,7 @@
 #include <Wire.h>
 #include <LSM303.h>
 
-const char* ssid = "robolaboros";
-const char* password = "robolaboros";
-const char* mqtt_server = "192.168.0.235";
+#include "secrets.h"   // ssid, password, mqtt_server (copy secrets.example.h to create it)
 const int mqttPort = 1883;
 
 // DEFAULT IDENTITY: Will be overwritten by the Dashboard on boot

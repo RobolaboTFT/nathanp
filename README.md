@@ -67,7 +67,7 @@ Aetherius/
 *   **Python:** Python 3.x
 *   **Hardware:** ESP32 development board, 3x servos per robot, LSM303 compass, Webcam.
 *   **External Systems:** Mosquitto MQTT Broker running on the network.
-*   **Python Packages:** `paho-mqtt`, `pygame`, `opencv-python`, `ultralytics`, `lap` (needed by ByteTrack), `Pillow`, `numpy`.
+*   **Python Packages:** `paho-mqtt`, `pygame`, `opencv-python`, `ultralytics`, `lap` (needed by ByteTrack), `Pillow`, `numpy`, `scipy` (listed in `system/requirements.txt`).
 *   **Arduino Libraries:** `WiFi`, `AsyncMqttClient`, `Ticker`, `ESP32Servo`, `Wire`, `LSM303`, `ArduinoOTA`.
 
 ## Installation
@@ -77,7 +77,7 @@ Aetherius/
     cd <repository_directory>
     python -m venv venv
     source venv/bin/activate  # On Windows: venv\Scripts\activate
-    pip install paho-mqtt pygame opencv-python ultralytics lap Pillow numpy
+    pip install -r system/requirements.txt
     cd system                 # every command below is run from this folder
     ```
 2.  **Install MQTT Broker:**
@@ -88,8 +88,8 @@ Aetherius/
 ## Configuration
 ### User-Configurable Parameters
 *   **`config.json`:** Maps physical robot MAC addresses to logical IDs (e.g., `Nemo1`) and compass calibration arrays. You must update the MAC addresses to match your specific ESP32 boards.
-*   **WiFi Credentials:** Hardcoded in the Arduino sketch. You must change `const char* ssid = "piscina";` and `const char* password = "piscinasolar";` to match your local network.
-*   **MQTT Broker IP:** Set in `config.json` for the dashboard. Must be manually updated in `simulation.py` (`MQTT_BROKER`) and the Arduino sketch (`mqtt_server`).
+*   **WiFi Credentials:** Stored in `system/MQTT_Async_Nemo_Protected/secrets.h`, which is ignored by Git. Copy `secrets.example.h` to `secrets.h` in the same folder and fill in `ssid`, `password` and `mqtt_server` for your local network.
+*   **MQTT Broker IP:** Set in `config.json` for the dashboard. Must be manually updated in `simulation.py` (`MQTT_BROKER`) and the Arduino sketch (`mqtt_server` in `secrets.h`).
 
 ### Internal Parameters (Do Not Change)
 *   **Coordinate Frame:** `config.json` → `"frame": {"width": 640, "height": 360}`. The vision tracker, the dashboard (video, where a click sets the selected robot's target, plus the Shape and Hungarian canvases) and the simulator all use this single 16:9 frame (same ratio as the camera, same scale on both axes: 1 unit = 2 camera px at 1280x720). Changing it changes the units sent to the robots, so the position gains (`Kp3`, `Kd3`), `max_speed` and the firmware's `JUMP_MARGIN` / `MIN_MOVE` must be retuned.
@@ -200,7 +200,7 @@ The YOLO model used by the tracker (`system/best9.pt`) is trained with the scrip
 ## Known Limitations
 *   **Current implementation:** The Arduino `Swarm/Hello` handshake only triggers once upon MQTT connection. There is no retry loop if the dashboard misses the message.
 *   **Current implementation:** `simulation.py` is hardcoded to simulate only `Nemo1`. It cannot simulate a full multi-robot swarm.
-*   **Current implementation:** The ESP32 WiFi credentials (`ssid` and `password`) are hardcoded into the firmware, requiring a recompile to change networks.
+*   **Current implementation:** The ESP32 WiFi credentials (`ssid` and `password`) are compiled into the firmware (`secrets.h`), requiring a recompile to change networks.
 *   **Current implementation:** The simulator artificially scales its coordinates back to the `config.json` frame to bypass the camera, which creates a slight scaling abstraction.
 
 ## Future Improvements

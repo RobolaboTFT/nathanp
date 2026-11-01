@@ -37,7 +37,7 @@ The process has 7 steps:
 
 1. **Take pictures** of the robots with Aetherius (or any other camera).
 2. **Move them** into the Vision folder.
-3. **Label them**, with the help of `best5.pt` to go faster.
+3. **Label them**, with the help of `best9.pt` to go faster.
 4. **Split them** into three groups (training / validation / test).
 5. **Train** the new model.
 6. **Check** that it is good.
@@ -67,19 +67,20 @@ vision_training/
 ├── README.md             this guide
 ├── config.py             shared settings (classes, training values, paths)
 ├── 1_extract_frames.py   video -> images (only if you start from a video)
-├── 2_prelabel.py         labeling assisted by best5.pt
+├── 2_prelabel.py         labeling assisted by best9.pt
 ├── 3_split_dataset.py    labeled images -> train / valid / test
 ├── 4_train.py            training + final evaluation on the test set
 ├── 5_test.py             live tracking test (same tracker as the dashboard)
 ├── evaluate.py           scores one or more models on the test pictures (any time)
 ├── requirements.txt      Python packages to install
 ├── models/
-│   ├── best5.pt          current model (used for pre-labeling)
+│   ├── best5.pt … best9.pt  trained models (best9.pt: current model, used for pre-labeling)
 │   └── yolo11n.pt        starting point for training
+├── runs/                 training results and test scores of each model
 ├── tools/
-│   ├── labelImg.exe          manual labeling tool (Windows)
+│   ├── labelImg.exe          manual labeling tool (Windows, not in the repository: see step 3b)
 │   ├── move_empty_frames.py  moves unlabeled pictures with no robot out of data/frames
-│   ├── propose_labels.py     best5.pt + color corrections -> data/proposals/
+│   ├── propose_labels.py     best9.pt + color corrections -> data/proposals/
 │   ├── remove_duplicates.py  moves near-identical pictures out of data/frames
 │   └── xml_to_yolo.py        converts labelImg .xml files (PascalVOC) into .txt (YOLO)
 └── data/
@@ -90,6 +91,11 @@ vision_training/
     ├── frames_xml_backup/    created by xml_to_yolo.py
     └── dataset/              created automatically by step 4
 ```
+
+> **Not in the Git repository:** `data/` (pictures and dataset, about 2 GB) and
+> `tools/labelImg.exe` are too big and are ignored by Git. After cloning, create
+> the folder for your pictures with `mkdir -p data/frames`, and get labelImg as
+> explained in [step 3b](#3b-manual-labeling-of-rejected-pictures).
 
 ---
 
@@ -265,14 +271,14 @@ out of the way:
 python tools/move_empty_frames.py
 ```
 
-`best5.pt` checks every picture that has no `.txt` yet and moves those with no
+`best9.pt` checks every picture that has no `.txt` yet and moves those with no
 robot to `data/frames_empty/`. Have a quick look in that folder: if a picture
 there does contain a robot, move it back to `data/frames/`.
 (Add `--dry-run` to only list them without moving anything.)
 
-### 3a. Pre-labeling with best5.pt (most of the work)
+### 3a. Pre-labeling with best9.pt (most of the work)
 
-`best5.pt` can already recognize the robots. It proposes the boxes, and you only
+`best9.pt` can already recognize the robots. It proposes the boxes, and you only
 **accept or reject** each proposal.
 
 ```bash
@@ -330,7 +336,9 @@ or the robots change, they must be measured again (see the top of the script).
 Pictures rejected with `n` have no `.txt` yet. Label them with **labelImg**.
 
 **Install / launch:**
-- **Windows**: run `tools/labelImg.exe`.
+- **Windows**: run `tools/labelImg.exe` (not in the Git repository: download
+  `windows_v1.8.1.zip` from the [labelImg releases](https://github.com/HumanSignal/labelImg/releases/tag/v1.8.1),
+  unzip it and put `labelImg.exe` in `tools/`).
 - **Mac / Linux**: labelImg is no longer maintained and **crashes with Python 3.10
   or newer** (`TypeError: arguments did not match any overloaded call: drawLine...`).
   Install it in a separate **Python 3.9** environment with Anaconda.
@@ -570,7 +578,7 @@ Move the robots and check that names stay correct. Press **`q`** to quit.
 ### 6.4 Compare with the old model
 
 ```bash
-python 5_test.py models/best5.pt 0
+python 5_test.py models/best9.pt 0
 ```
 
 Only keep the new model if it does **better**.
@@ -579,18 +587,18 @@ Only keep the new model if it does **better**.
 
 ## Step 7: Use the new model in Aetherius
 
-1. **Copy** `vision_training/models/best7.pt` into the `system/` folder.
-2. Open `system/main.py` and replace this line:
+1. **Copy** the new model (for example `vision_training/models/best10.pt`) into the `system/` folder.
+2. Open `system/vision/tracker.py` and change the default model:
    ```python
-   self.vision = VisionTracker()
+   model_path: str = "best9.pt",
    ```
-   with:
+   becomes:
    ```python
-   self.vision = VisionTracker(model_path="best7.pt")
+   model_path: str = "best10.pt",
    ```
 3. Restart Aetherius.
 
-If anything goes wrong, put the original line back to return to `best5.pt`.
+If anything goes wrong, put `"best9.pt"` back to return to the previous model.
 
 ---
 

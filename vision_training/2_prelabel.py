@@ -1,6 +1,6 @@
-"""Step 2: pre-label images with best5.pt (equivalent of "labeling.ipynb").
+"""Step 2: pre-label images with best9.pt (equivalent of "labeling.ipynb").
 
-For each image, best5.pt predicts the robots and shows the boxes.
+For each image, best9.pt predicts the robots and shows the boxes.
     s = save the .txt and go to the next image
     n = skip without saving (label it manually later with labelImg)
     q = quit
@@ -16,7 +16,7 @@ The notes at the bottom say what was changed and why.
 Examples:
     python 2_prelabel.py
     python 2_prelabel.py --proposals data/proposals
-    python 2_prelabel.py --folder other/folder --model models/best5.pt
+    python 2_prelabel.py --folder other/folder --model models/best9.pt
 """
 import argparse
 import json
@@ -69,7 +69,7 @@ def main():
     p.add_argument("--model", type=Path, default=config.PRELABEL_MODEL)
     p.add_argument("--conf", type=float, default=config.PRELABEL_CONF, help="confidence threshold")
     p.add_argument("--proposals", type=Path, default=None,
-                   help="folder of proposals made by tools/propose_labels.py (instead of running best5.pt)")
+                   help="folder of proposals made by tools/propose_labels.py (instead of running the model)")
     args = p.parse_args()
 
     notes = {}

@@ -1,0 +1,8 @@
+paho-mqtt>=2.0
+pygame
+opencv-python
+ultralytics>=8.3      # YOLO11 (best9.pt)
+lap                   # needed by ByteTrack
+Pillow
+numpy
+scipy                 # linear_sum_assignment in main.py

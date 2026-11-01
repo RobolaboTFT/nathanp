@@ -1,6 +1,6 @@
 """Move the not-yet-labeled images that contain no robot out of data/frames.
 
-best5.pt looks at every image that has no .txt yet. If it finds no robot
+best9.pt looks at every image that has no .txt yet. If it finds no robot
 (even with a low confidence threshold), the image is moved to
 data/frames_empty/. You then only have images with robots left to label.
 

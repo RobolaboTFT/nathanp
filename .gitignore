@@ -14,3 +14,6 @@ Pic/
 vision_training/data/
 vision_training/meeting/
 vision_training/tools/labelImg.exe
+
+# Robot firmware: real Wi-Fi password (template: secrets.example.h)
+secrets.h
