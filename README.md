@@ -50,7 +50,7 @@ project/
 ├── simulation.py               # 2D Pygame simulator
 ├── config.json                 # Configuration file for network and robot identities
 ├── best5.pt                    # Pre-trained YOLO model for robot tracking
-├── MQTT_Async_Nemo_Ryad_...ino # Arduino/ESP32 firmware for the physical robots
+├── MQTT_Async_Nemo_Protected/  # Arduino/ESP32 firmware for the physical robots
 ├── core/
 │   └── robot.py                # Dataclasses defining ControlState and RobotState
 ├── network/
