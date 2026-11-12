@@ -319,7 +319,7 @@ The simplest loop. The compass measures the heading, a PID compares it with `des
 
 <img src="images/loop_orientation.png" width="600">
 
-In this mode, $u$ is added directly in command units (not in force units as in the other modes). The same `Kp1` therefore has about 78 times (90·√3/2) less effect here than in DIRECTION or POSITION. Expect to need different `Kp1` values for this mode and for the two moving modes.
+$u$ is a force, on the same scale as in DIRECTION and POSITION, so `Kp1` has the same strength in all three modes.
 
 ### 7.5 DIRECTION: move without the camera (state 0)
 
@@ -373,7 +373,7 @@ Tune in the simulator first. Its gains are not exactly the gains of the real rob
 ### 7.9 Safety rules shared by all the PIDs
 
 - Angle wrapping: every angle error takes the shortest way round (−180° to +180°). Going from 355° to 5° is a +10° error, not −350°.
-- Anti-windup: each integral is bounded so that its contribution stays small: 0.5 force units for the heading in DIRECTION and POSITION, 30 command units in ORIENTATION, 90° for the direction of travel.
+- Anti-windup: each integral is bounded so that its contribution stays small: 0.5 force units for the heading (in ORIENTATION, DIRECTION and POSITION), 90° for the direction of travel.
 - Reset on change: a new gain, setpoint or mode clears the integrals and previous errors. The derivative is skipped on the next step, so a new setpoint does not cause a kick.
 - Filtered derivative on the heading, because the compass is noisy.
 

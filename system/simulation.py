@@ -34,6 +34,12 @@ FRAME_W, FRAME_H = _frame.get("width", 640), _frame.get("height", 360)
 ROBOT_IDS = robot_ids_from_config(_config)
 FPS = 60
 
+# --- Contact model ---
+ROBOT_RESTITUTION = 0.1     # bounciness of robot/robot contacts (0 = no bounce, 1 = perfectly elastic)
+WALL_RESTITUTION = 0.1      # bounciness of walls and pool edges
+BOUNCE_MIN_SPEED = 5.0      # px/s, slower impacts do not bounce (avoids jitter at rest)
+COLLISION_ITERATIONS = 4    # contact passes per frame (stabilizes dense swarms)
+
 # --- Colors matching the UI palette (Nemo 1, 2, 3...), reused from the start beyond 10 robots ---
 ROBOT_PALETTE = [
     (255, 235, 59),   # Yellow
@@ -56,6 +62,14 @@ def robot_color(r_id):
 _network = _config.get("network", {})
 MQTT_BROKER = _network.get("broker_ip", "localhost")
 MQTT_PORT = _network.get("broker_port", 1883)
+
+def bounce(v, restitution, inward_sign):
+    """Reflects a speed component that points out of the pool (inward_sign = sign of the speed
+    when it points back inside). Slow impacts are simply stopped."""
+    if v * inward_sign >= 0:
+        return v  # already moving away from the edge
+    return 0.0 if abs(v) < BOUNCE_MIN_SPEED else -restitution * v
+
 
 class RobotPhysique:
     def __init__(self, robot_id, start_x, start_y, color):
@@ -83,8 +97,8 @@ class RobotPhysique:
         # Physical parameters
         self.force_multiplier:float = 30      # Global power of the simulated motors
         self.torque_multiplier:float = 30     # Efficiency of the rotation
-        self.linear_viscosity:float = 0.2     # Water viscosity on translation (1 = none, 0 = frozen)
-        self.angular_viscosity:float = 0.2    # Water viscosity on rotation
+        self.linear_viscosity:float = 0.2     # Linear drag coefficient on translation (force = -c * v): 0 = no drag, higher = water brakes more
+        self.angular_viscosity:float = 0.2    # Same drag coefficient on rotation (torque = -c * omega)
         self.mass:float = 1.0 
         self.inertia:float = 1.0
 
@@ -171,10 +185,12 @@ class RobotPhysique:
             self.integral += err * dt
             
             pid_rot = err * self.Kp1 + self.integral * self.Ki1 + (err - self.previouserror) * self.Kd1 / dt
-            
-            self.M1 = pid_rot + 90
-            self.M2 = pid_rot + 90
-            self.M3 = pid_rot + 90
+
+            # Same scale as states 0 and 2: the PID output is a normalized force (±1),
+            # converted to a motor command with the same 90 * sqrt(3)/2 factor
+            self.M1 = 90 + pid_rot * 90 * math.sqrt(3) / 2
+            self.M2 = self.M1
+            self.M3 = self.M1
 
             self.M1 = (self.M1 - 90) * self.level + 90
             self.M2 = (self.M2 - 90) * self.level + 90
@@ -273,20 +289,20 @@ class RobotPhysique:
         self.y -= self.vy*dt  # Y axis inverted in Pygame
         self.angle = (self.angle + self.omega*dt) % 360
 
-        # 6. Blocking the robots on the edge of the environment
+        # 6. Pool edges: pushed back inside, normal speed reflected with restitution
         if self.x < ROBOT_RADIUS:
             self.x = ROBOT_RADIUS
-            self.vx = 0.0
+            self.vx = bounce(self.vx, WALL_RESTITUTION, 1)
         elif self.x > WIDTH - ROBOT_RADIUS:
             self.x = WIDTH - ROBOT_RADIUS
-            self.vx = 0.0
+            self.vx = bounce(self.vx, WALL_RESTITUTION, -1)
 
         if self.y < ROBOT_RADIUS:
             self.y = ROBOT_RADIUS
-            self.vy = 0.0
+            self.vy = bounce(self.vy, WALL_RESTITUTION, -1)  # screen top = robot "up"
         elif self.y > HEIGHT - ROBOT_RADIUS:
             self.y = HEIGHT - ROBOT_RADIUS
-            self.vy = 0.0
+            self.vy = bounce(self.vy, WALL_RESTITUTION, 1)
 
     def draw(self, surface, font):
         """Drawing robot and heading"""
@@ -335,8 +351,9 @@ def push_out_of_walls(r):
         # Speed in screen coordinates is (vx, -vy): Pygame's y axis points down
         into = r.vx * nx - r.vy * ny
         if into < 0:
-            r.vx -= into * nx
-            r.vy += into * ny
+            e = 0.0 if -into < BOUNCE_MIN_SPEED else WALL_RESTITUTION
+            r.vx -= (1 + e) * into * nx
+            r.vy += (1 + e) * into * ny
 
 
 class HandDrag:
@@ -413,28 +430,49 @@ class HandDrag:
         self.robot = None
 
 
-def handle_collisions(robots_dict):
-    """Separates active robots to prevent overlapping upon contact."""
-    # Filter to keep only active robots
+def handle_collisions(robots_dict, held=None):
+    """Active robots collide like discs: positions are separated in proportion to their inverse
+    mass, and an impulse along the contact normal changes their speeds (with restitution).
+    A robot held by the hand ('held') is immovable: the others get pushed instead of it."""
     ids = [r_id for r_id, r in robots_dict.items() if r.is_active]
-    
-    for i in range(len(ids)):
-        for j in range(i + 1, len(ids)):
-            r1 = robots_dict[ids[i]]
-            r2 = robots_dict[ids[j]]
-            dx = r2.x - r1.x
-            dy = r2.y - r1.y
-            dist = math.hypot(dx, dy)
-            min_dist = ROBOT_RADIUS * 2
+    min_dist = ROBOT_RADIUS * 2
 
-            if 0 < dist < min_dist:
-                overlap = 0.5 * (min_dist - dist)
-                nx = dx / dist
-                ny = dy / dist
-                r1.x -= nx * overlap
-                r1.y -= ny * overlap
-                r2.x += nx * overlap
-                r2.y += ny * overlap
+    for _ in range(COLLISION_ITERATIONS):
+        for i in range(len(ids)):
+            for j in range(i + 1, len(ids)):
+                r1 = robots_dict[ids[i]]
+                r2 = robots_dict[ids[j]]
+                dx = r2.x - r1.x
+                dy = r2.y - r1.y
+                dist = math.hypot(dx, dy)
+                if not 0 < dist < min_dist:
+                    continue
+
+                w1 = 0.0 if r1 is held else 1.0 / r1.mass   # inverse masses
+                w2 = 0.0 if r2 is held else 1.0 / r2.mass
+                w = w1 + w2
+                if w == 0:
+                    continue
+                nx, ny = dx / dist, dy / dist   # normal from r1 to r2 (screen coordinates)
+
+                # 1. Position: remove the overlap, the lighter robot moves more
+                overlap = min_dist - dist
+                r1.x -= nx * overlap * w1 / w
+                r1.y -= ny * overlap * w1 / w
+                r2.x += nx * overlap * w2 / w
+                r2.y += ny * overlap * w2 / w
+
+                # 2. Speed: impulse along the normal, only if they are approaching
+                # (screen speed is (vx, -vy) because Pygame's y axis points down)
+                v_rel = (r2.vx - r1.vx) * nx - (r2.vy - r1.vy) * ny
+                if v_rel >= 0:
+                    continue
+                e = 0.0 if -v_rel < BOUNCE_MIN_SPEED else ROBOT_RESTITUTION
+                j_imp = -(1 + e) * v_rel / w
+                r1.vx -= j_imp * w1 * nx
+                r1.vy += j_imp * w1 * ny
+                r2.vx += j_imp * w2 * nx
+                r2.vy -= j_imp * w2 * ny
 
 
 # --- Instantiation of the robots listed in config.json ---
@@ -548,7 +586,7 @@ def main():
                 r.update_physics(dt)
 
         # Collision management (a held robot pushes the others, then stays under the cursor)
-        handle_collisions(robots)
+        handle_collisions(robots, hand.robot)
         hand.hold()
         handle_walls(robots)  # last, so nothing (collision, hand) can leave a robot inside a wall
 

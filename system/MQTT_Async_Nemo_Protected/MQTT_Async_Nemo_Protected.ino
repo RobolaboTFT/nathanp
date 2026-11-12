@@ -95,8 +95,7 @@ const float DEADBAND = 3;                    // |offset| below this is treated a
 const unsigned long REVERSE_PAUSE_MS = 200;  // dwell time at neutral before reversing
 
 // PID safety
-const float I_TERM_MAX_FORCE = 0.5;   // max integral contribution in states 0/2 (force units, translation term is ~1.15)
-const float I_TERM_MAX_CMD   = 30;    // max integral contribution in state 1 (command units)
+const float I_TERM_MAX_FORCE = 0.5;   // max integral contribution in states 0/1/2 (force units, translation term is ~1.15)
 const float D_FILTER         = 0.2;   // low-pass on the derivative (0..1, smaller = smoother)
 
 struct EscChannel {
@@ -519,9 +518,10 @@ void loop() {
     else if (state == 1) {
       // Shortest-way rotation error (was not wrapped at all before: 355 deg -> 5 deg gave -350)
       float roterror = wrap180(desired_rotation - measured_orientation);
-      integral = clampIntegral(integral + roterror * dt, Ki1, I_TERM_MAX_CMD);
+      integral = clampIntegral(integral + roterror * dt, Ki1, I_TERM_MAX_FORCE);
       float u = roterror * Kp1 + integral * Ki1 + headingDerivative(roterror, dt) * Kd1;
-      M1 = u + 90; M2 = u + 90; M3 = u + 90;
+      // Same scale as states 0 and 2: u is a normalized force, converted with the same 90 * sqrt(3)/2 factor
+      M1 = 90 + u * 90 * sqrt(3) / 2; M2 = M1; M3 = M1;
       M1 = (M1 - 90) * level + 90; M2 = (M2 - 90) * level + 90; M3 = (M3 - 90) * level + 90;
       previouserror = roterror;
       pid_fresh = false;
