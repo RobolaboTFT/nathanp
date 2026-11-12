@@ -347,13 +347,6 @@ On each new camera position, the outer loop does four steps:
 3. Direction PID: the error is the angle between where the robot should go (the bearing) and where it really goes. The PID output is added to the bearing to give the push direction: `θ = bearing + PID(error)`.
 4. Speed PD: the distance to the target gives the speed: `speed = level · clamp(Kp3·distance + Kd3·d(distance)/dt, 0, 1)`. Far from the target, the robot goes at full `level`. Close to it, the robot slows down. While the robot approaches, the derivative is negative, so `Kd3` brakes before the target and limits overshoot.
 
-#### Why the direction loop is needed
-
-The push direction $\theta$ is an angle in the robot's frame, but the bearing is measured in the camera frame. The angle between the two frames is not known: it depends on the heading held and on how the compass and the camera are placed. Without correction, the robot would push at the right angle in the wrong frame, and miss the target by that unknown angle. The direction loop measures the real path with the camera and closes the gap:
-
-- With P only, a frame offset δ leaves a residual error of δ / (1 + Kp2). A larger `Kp2` shrinks it.
-- With I, the integral learns the offset and removes it completely. It is bounded to ±90°.
-
 #### When the camera loses the robot
 
 If no new position arrives for 1 s, the speed drops to 0 and the robot stops translating. The next position restarts the outer loop cleanly, without a derivative step. Positions that jump impossibly far are rejected first (see [6.3](#63-safety-layers-in-the-firmware)).
