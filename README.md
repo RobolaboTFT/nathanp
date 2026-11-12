@@ -317,16 +317,7 @@ The loop runs every 10 ms (100 Hz): read the compass, compute the commands for t
 
 The simplest loop. The compass measures the heading, a PID compares it with `desired_rotation`, and the output $u$ goes to all three thrusters equally, so the robot only turns.
 
-```mermaid
-flowchart LR
-    R["desired_rotation"] -->|"+"| S(("Σ"))
-    S -->|"heading error<br/>wrapped to ±180°"| C["PID<br/>Kp1 Ki1 Kd1"]
-    C -->|"u"| MIX["M1 = M2 = M3<br/>= 90 + u · level"]
-    MIX --> ESC["ESC<br/>protection"]
-    ESC --> ROB["Robot"]
-    ROB --> COMP["Compass"]
-    COMP -->|"− measured_orientation"| S
-```
+<img src="images/loop_orientation.png" width="600">
 
 In this mode, $u$ is added directly in command units (not in force units as in the other modes). The same `Kp1` therefore has about 78 times (90·√3/2) less effect here than in DIRECTION or POSITION. Expect to need different `Kp1` values for this mode and for the two moving modes.
 
@@ -334,18 +325,7 @@ In this mode, $u$ is added directly in command units (not in force units as in t
 
 The robot translates in the fixed direction $\theta$ = `desired_direction`, and the heading loop keeps it from turning while it moves. Without that loop, any small difference between the thrusters, or a wave, would slowly rotate the robot, and its whole frame (and so its direction of travel) would rotate with it.
 
-```mermaid
-flowchart LR
-    D["desired_direction θ"] --> MIX
-    R["desired_orientation"] -->|"+"| S(("Σ"))
-    S -->|"heading error"| C["PID<br/>Kp1 Ki1 Kd1"]
-    C -->|"u"| MIX["Motor mixing<br/>F<sub>i</sub>(θ) + u"]
-    MIX --> SC["Scale<br/>× level"]
-    SC --> ESC["ESC<br/>protection"]
-    ESC --> ROB["Robot"]
-    ROB --> COMP["Compass"]
-    COMP -->|"− measured_orientation"| S
-```
+<img src="images/loop_direction.png" width="600">
 
 Only the heading is closed-loop. The direction is open-loop: nothing measures where the robot really goes. `desired_direction` is an angle in the robot's frame, so the direction in the pool depends on the heading being held. This mode is useful for tests and for tuning the heading gains, because it does not need the camera.
 
@@ -356,42 +336,9 @@ This mode uses two nested loops running at different rates.
 - The outer loop runs only when a new camera position arrives (about 30 Hz). It decides which way to push ($\theta$) and how hard (speed).
 - The inner loop runs every 10 ms. It is the heading loop of DIRECTION mode: it holds `desired_orientation` while the robot pushes in the direction chosen by the outer loop.
 
-```mermaid
-flowchart LR
-    subgraph OUTER["Outer loop: on each new camera position, about 30 Hz"]
-        direction LR
-        T["Target<br/>desired_x_pos, desired_y_pos"] --> B["Bearing to target<br/>atan2"]
-        T --> DIST["Distance to target"]
-        B -->|"+"| S2(("Σ"))
-        S2 -->|"direction error"| C2["PID<br/>Kp2 Ki2 Kd2"]
-        C2 -->|"correction"| S3(("Σ"))
-        B -->|"+ bearing"| S3
-        S3 --> TH["θ = dir_theta"]
-        DIST --> C3["PD<br/>Kp3 Kd3"]
-        C3 --> SAT["Clamp to<br/>0 … level"]
-        SAT --> SP["speed"]
-    end
+<img src="images/loop_position.png" width="800">
 
-    subgraph INNER["Inner loop: every 10 ms"]
-        direction LR
-        R["desired_orientation"] -->|"+"| S1(("Σ"))
-        S1 -->|"heading error"| C1["PID<br/>Kp1 Ki1 Kd1"]
-        C1 -->|"u"| MIX["Motor mixing<br/>F<sub>i</sub>(θ) + u"]
-        MIX --> SC["Scale<br/>× speed"]
-        SC --> ESC["ESC<br/>protection"]
-    end
-
-    TH --> MIX
-    SP --> SC
-    ESC --> ROB["Robot"]
-    ROB --> COMP["Compass"]
-    COMP -->|"− measured_orientation"| S1
-    ROB --> CAM["Camera + YOLO<br/>x_pos, y_pos"]
-    CAM --> DIST
-    CAM --> B
-    CAM --> TRAV["Direction of travel<br/>computed_direction"]
-    TRAV -->|"−"| S2
-```
+This diagram comes from the previous team. The current firmware differs in three details, described in the steps below: the output of the direction PID is added to the bearing instead of replacing it, the speed controller (PID<sub>3</sub>) is a PD clamped between 0 and `level`, and the outer loop only runs when a new camera position arrives.
 
 On each new camera position, the outer loop does four steps:
 
