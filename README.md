@@ -271,8 +271,8 @@ To translate without rotating, in a direction $\theta$, measured in the robot's 
 
 $$
 \begin{cases}
-F_1 = \dfrac{2}{\sqrt{3}} \cos\theta \\[6pt]
-F_2 = -\dfrac{1}{\sqrt{3}} \left( \cos\theta + \sqrt{3}\,\sin\theta \right) \\[6pt]
+F_1 = \dfrac{2}{\sqrt{3}} \cos\theta \\
+F_2 = -\dfrac{1}{\sqrt{3}} \left( \cos\theta + \sqrt{3}\,\sin\theta \right) \\
 F_3 = -\dfrac{1}{\sqrt{3}} \left( \cos\theta - \sqrt{3}\,\sin\theta \right)
 \end{cases}
 $$
