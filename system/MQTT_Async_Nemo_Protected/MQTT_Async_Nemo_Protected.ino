@@ -9,6 +9,8 @@
 //  - outlier rejection on camera positions (impossible jumps ignored, re-lock after 5 in a row)
 //    tune with <name>/max_speed (camera px/s, default 150); counter published on <name>/pos_rejected
 // New MQTT topics: <name>/max_cmd (0..90, default 70), <name>/slew_rate (units/s, default 200)
+// Every safety parameter is tunable live over MQTT (see onMqttMessage). Values are not saved:
+// the defaults below come back at every reboot.
 
 #include <WiFi.h>
 #include <AsyncMqttClient.h>
@@ -86,17 +88,18 @@ Ticker mqttReconnectTimer;
 //   3. reversal guard    : to change direction the motor must ramp down to neutral
 //                          and stay there REVERSE_PAUSE_MS before spinning the other way
 //   4. slew-rate limit   : command changes by at most SLEW_RATE units per second
-// MAX_CMD and SLEW_RATE can be tuned live from the dashboard (<name>/max_cmd, <name>/slew_rate).
+// All four limits can be tuned live over MQTT (topics after each "->").
+// NEUTRAL stays fixed: the control code writes the literal 90 in many places.
 // =====================================================================
 const float NEUTRAL = 90;                    // servo-angle neutral (1500 us)
 float MAX_CMD = 70;                          // max offset from neutral (0..90)      -> <name>/max_cmd
 float SLEW_RATE = 200;                       // max change, command units per second -> <name>/slew_rate
-const float DEADBAND = 3;                    // |offset| below this is treated as neutral
-const unsigned long REVERSE_PAUSE_MS = 200;  // dwell time at neutral before reversing
+float DEADBAND = 3;                          // |offset| below this is treated as neutral -> <name>/deadband
+unsigned long REVERSE_PAUSE_MS = 200;        // dwell time at neutral before reversing   -> <name>/reverse_pause_ms
 
 // PID safety
-const float I_TERM_MAX_FORCE = 0.5;   // max integral contribution in states 0/1/2 (force units, translation term is ~1.15)
-const float D_FILTER         = 0.2;   // low-pass on the derivative (0..1, smaller = smoother)
+float I_TERM_MAX_FORCE = 0.5;   // max integral contribution in states 0/1/2 (force units, translation term is ~1.15) -> <name>/i_term_max
+float D_FILTER         = 0.2;   // low-pass on the derivative (0..1, smaller = smoother) -> <name>/d_filter
 
 struct EscChannel {
   float out = NEUTRAL;            // command actually sent to the ESC
@@ -115,8 +118,8 @@ float d_heading_filt = 0;
 // computed on that sample with dt = time between two samples; the inner heading
 // loop keeps running every 10 ms with the last dir_theta / speedadjust.
 // =====================================================================
-const unsigned long POS_TIMEOUT_MS = 1000; // no new position for this long -> stop translating
-const float MIN_MOVE = 2.0;                // min displacement (camera px) to recompute the heading of travel
+unsigned long POS_TIMEOUT_MS = 1000;       // no new position for this long -> stop translating -> <name>/pos_timeout_ms
+float MIN_MOVE = 2.0;                      // min displacement (camera px) to recompute the heading of travel -> <name>/min_move
                                            // (below this, atan2 of camera noise gives a random direction)
 portMUX_TYPE posMux = portMUX_INITIALIZER_UNLOCKED;
 float pending_x = 0, pending_y = 0;        // written by the MQTT task
@@ -129,12 +132,25 @@ unsigned long last_pos_ms = 0;             // time of the last position used by 
 // from the last accepted position. After RELOCK_COUNT rejections in a row we assume the robot
 // really is there (picked up and moved, tracking lost and re-acquired) and re-lock on it.
 float MAX_SPEED = 150;                     // max plausible robot speed, camera px/s -> <name>/max_speed
-const float JUMP_MARGIN = 15;              // tolerance for detection noise, camera px
-const int RELOCK_COUNT = 5;                // consecutive rejections before accepting the new position
+float JUMP_MARGIN = 15;                    // tolerance for detection noise, camera px -> <name>/jump_margin
+int RELOCK_COUNT = 5;                      // consecutive rejections before accepting the new position -> <name>/relock_count
 int rejected_in_a_row = 0;
 unsigned long total_rejected = 0;          // published on <name>/pos_rejected for diagnosis
 bool have_accepted_pos = false;
 unsigned long accepted_ms = 0;
+
+// =====================================================================
+// SWARM (state 5) - lidar swarm, commanded by the swarm node (swarm_node.py on the PC)
+// The node sends <name>/swarm_cmd = "direction_deg,thrust": direction of travel in the robot
+// frame (0 = heading, counterclockwise) and thrust 0..1. They are applied with the same mixing
+// and heading hold as state 0. Without a new command for SWARM_CMD_TIMEOUT_MS, the thrust drops
+// to 0 (the heading hold keeps running), so a crashed node or a lost link stops the robot quickly.
+// =====================================================================
+unsigned long SWARM_CMD_TIMEOUT_MS = 1500; // -> <name>/swarm_cmd_timeout_ms
+portMUX_TYPE swarmMux = portMUX_INITIALIZER_UNLOCKED;
+float swarm_dir_deg = 0, swarm_thrust = 0; // written by the MQTT task
+volatile unsigned long swarm_cmd_ms = 0;   // time of the last swarm command
+bool swarm_cmd_received = false;
 bool pos_fresh = true;                     // first outer step after resetval(): no derivative
 bool outer_ready = false;                  // false until the outer loop has produced a dir_theta
 
@@ -362,6 +378,19 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
     return; // Exit function so we don't try to parse this string as a float
   }
 
+  // Swarm command from the swarm node: "direction_deg,thrust" (two values, so not a single float)
+  if (String(topic) == robotName + "/swarm_cmd") {
+    int comma = message.indexOf(',');
+    if (comma > 0) {
+      float dir = message.substring(0, comma).toFloat();
+      float thrust = constrain(message.substring(comma + 1).toFloat(), 0.0f, 1.0f);
+      portENTER_CRITICAL(&swarmMux);
+      swarm_dir_deg = dir; swarm_thrust = thrust; swarm_cmd_ms = millis(); swarm_cmd_received = true;
+      portEXIT_CRITICAL(&swarmMux);
+    }
+    return;
+  }
+
   // Process standard telemetry commands
   data = message.toFloat();
 
@@ -398,6 +427,15 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
   else if (String(topic) == robotName + "/max_cmd") { MAX_CMD = constrain(data, 0.0f, 90.0f); }
   else if (String(topic) == robotName + "/slew_rate") { SLEW_RATE = constrain(data, 10.0f, 2000.0f); }
   else if (String(topic) == robotName + "/max_speed") { MAX_SPEED = constrain(data, 10.0f, 5000.0f); }
+  else if (String(topic) == robotName + "/deadband") { DEADBAND = constrain(data, 0.0f, 20.0f); }
+  else if (String(topic) == robotName + "/reverse_pause_ms") { REVERSE_PAUSE_MS = (unsigned long)constrain(data, 0.0f, 2000.0f); }
+  else if (String(topic) == robotName + "/i_term_max") { I_TERM_MAX_FORCE = constrain(data, 0.0f, 2.0f); }
+  else if (String(topic) == robotName + "/d_filter") { D_FILTER = constrain(data, 0.01f, 1.0f); }
+  else if (String(topic) == robotName + "/pos_timeout_ms") { POS_TIMEOUT_MS = (unsigned long)constrain(data, 100.0f, 10000.0f); }
+  else if (String(topic) == robotName + "/min_move") { MIN_MOVE = constrain(data, 0.0f, 50.0f); }
+  else if (String(topic) == robotName + "/jump_margin") { JUMP_MARGIN = constrain(data, 0.0f, 640.0f); }
+  else if (String(topic) == robotName + "/relock_count") { RELOCK_COUNT = constrain(int(data), 1, 100); }
+  else if (String(topic) == robotName + "/swarm_cmd_timeout_ms") { SWARM_CMD_TIMEOUT_MS = (unsigned long)constrain(data, 100.0f, 5000.0f); }
 }
 
 void connectToMqtt() {
@@ -564,6 +602,36 @@ void loop() {
       }
       calib_progress = 100.0 * elapsed / CALIB_DURATION_MS;
       if (elapsed >= CALIB_DURATION_MS) { finishCalibration(); }
+    }
+
+    else if (state == 5) {
+      // Last command of the swarm node, dropped to zero thrust when too old
+      portENTER_CRITICAL(&swarmMux);
+      float dir_deg = swarm_dir_deg, thrust = swarm_thrust;
+      unsigned long cmd_ms = swarm_cmd_ms;
+      bool received = swarm_cmd_received;
+      portEXIT_CRITICAL(&swarmMux);
+      if (!received || (long)(millis() - cmd_ms) > (long)SWARM_CMD_TIMEOUT_MS) { thrust = 0; }
+
+      dir_theta = dir_deg * pi / 180;
+      headingerror = wrap180(desired_orientation - measured_orientation);
+      integral = clampIntegral(integral + headingerror * dt, Ki1, I_TERM_MAX_FORCE);
+      float pid1 = headingerror * Kp1 + integral * Ki1 + headingDerivative(headingerror, dt) * Kd1;
+
+      // Same mixing as state 0, translation scaled by the thrust
+      F1 = thrust * 2 * cos(dir_theta) / sqrt(3) + pid1;
+      F2 = -thrust * (cos(dir_theta) + sqrt(3) * sin(dir_theta)) / sqrt(3) + pid1;
+      F3 = -thrust * (cos(dir_theta) - sqrt(3) * sin(dir_theta)) / sqrt(3) + pid1;
+
+      M1 = 90 + F1 * 90 * sqrt(3) / 2; M2 = 90 + F2 * 90 * sqrt(3) / 2; M3 = 90 + F3 * 90 * sqrt(3) / 2;
+      M1 = (M1 - 90) * level + 90; M2 = (M2 - 90) * level + 90; M3 = (M3 - 90) * level + 90;
+      previouserror = headingerror;
+      pid_fresh = false;
+    }
+
+    else {
+      // Unknown state (a typo, a state from a newer dashboard...): never keep the last command
+      M1 = 90; M2 = 90; M3 = 90;
     }
 
     // ESC protection: amplitude limit, deadband, reversal guard, slew rate.

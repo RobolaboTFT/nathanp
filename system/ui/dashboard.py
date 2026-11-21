@@ -2,14 +2,13 @@ import tkinter as tk
 from tkinter import ttk  # Import ttk for the Notebook (tabs)
 from tkinter import messagebox
 import tkinter.font as tkfont
-import queue
 from PIL import Image, ImageTk
 import numpy as np
 import math
 import time
 from typing import Dict, Callable, Optional, Tuple
 
-from core.robot import RobotState, ControlState
+from core.robot import RobotState, ControlState, SAFETY_PARAMS
 
 # Typography: one family, three sizes. Values use the platform monospace font so digits stay aligned.
 FONT_TITLE = ("Helvetica", 20, "bold")
@@ -34,7 +33,10 @@ def robot_text_color(r_id: int) -> str:
 
 MODE_COLORS = {ControlState.DIRECTION: "#1565c0", ControlState.ORIENTATION: "#6a1b9a",
                ControlState.POSITION: "#2e7d32", ControlState.STOP: "#616161",
-               ControlState.CALIBRATE: "#e65100"}
+               ControlState.CALIBRATE: "#e65100", ControlState.SWARM: "#00838f"}
+
+# Swarm behaviours, in the order of core.swarm.Behaviour (index = number sent to the robot)
+SWARM_BEHAVIOURS = ["Avoid", "Aggregate", "Disperse", "Flock"]
 
 # Freshness thresholds (s). Robots publish telemetry every 50 ms, the camera runs at video rate.
 FRESH_S = 1.0
@@ -69,7 +71,6 @@ class DashboardUI:
         self._shown_connected: Optional[bool] = None  # Last state painted on the connection labels
         self.broker_label = "localhost:1883"
         self.position_source = "cam"  # label of the position freshness on the robot cards
-        self.video_queue = queue.Queue(maxsize=2)
         
         # Dimensions
         # Shared coordinate frame (16:9 like the camera): video, target canvases and robot positions
@@ -84,6 +85,16 @@ class DashboardUI:
         self.on_picture_toggle: Optional[Callable[[bool], None]] = None
         self.on_snapshot_request: Optional[Callable[[], None]] = None
         self.on_window_close: Optional[Callable[[], None]] = None
+        # Motor-1-up reference of a robot for this session (robot_id, compass value), for the virtual lidar
+        self.on_compass_up: Optional[Callable[[int, float], None]] = None
+        self.compass_up: Dict[int, float] = {}
+        self.require_compass_up = False  # set by main.py when the virtual lidar needs these references
+        # Trial recording (side-by-side video + log) and lidar map window
+        self.on_video_toggle: Optional[Callable[[bool], bool]] = None   # returns False if it could not start
+        self.on_map_toggle: Optional[Callable[[bool], None]] = None
+        self.video_on = False
+        self.map_window: Optional[tk.Toplevel] = None
+        self.map_photo = None
 
         # --- Hungarian shape assignment ---
         # Returns {robot_id: target_index} once robots are assigned, or None on error
@@ -133,10 +144,15 @@ class DashboardUI:
         # Clicking anywhere outside a text field gives the keyboard back to the window, so Space stops again
         self.root.bind_all("<Button-1>", self._release_text_focus, add="+")
 
-        # Status bar, packed before the notebook so it keeps its place when the window shrinks
-        self.lbl_status = tk.Label(self.root, text="Ready", font=FONT_TEXT, anchor="w", padx=10, pady=4,
-                                   relief=tk.SUNKEN, borderwidth=1)
-        self.lbl_status.pack(side=tk.BOTTOM, fill=tk.X)
+        # Status bar, packed before the notebook so it keeps its place when the window shrinks.
+        # Right side: the helper programs started by main.py (simulator, virtual lidar, swarm node)
+        status_bar = tk.Frame(self.root, relief=tk.SUNKEN, borderwidth=1)
+        status_bar.pack(side=tk.BOTTOM, fill=tk.X)
+        self.frame_helpers = tk.Frame(status_bar)
+        self.frame_helpers.pack(side=tk.RIGHT, padx=(0, 10))
+        self.helper_labels: Dict[str, tk.Label] = {}
+        self.lbl_status = tk.Label(status_bar, text="Ready", font=FONT_TEXT, anchor="w", padx=10, pady=4)
+        self.lbl_status.pack(side=tk.LEFT, fill=tk.X, expand=True)
 
         # Tab system creation
         self.notebook = ttk.Notebook(self.root)
@@ -218,6 +234,27 @@ class DashboardUI:
         ttk.Button(frame_mqtt, text="Connect", command=self._trigger_connect).pack(side=tk.LEFT, padx=10)
         self.lbl_conn = ttk.Label(frame_mqtt, text="", font=FONT_LABEL, anchor="w", width=30)
         self.lbl_conn.pack(side=tk.LEFT, padx=(0, 5))
+
+        # Lidar swarm behaviours, sent to the whole swarm. Disabled with real robots unless config.json
+        # says their firmware knows state 5 ("swarm": {"real_robots": true}); older firmware would keep
+        # its last motor command. Enabled by main.py through enable_swarm_mode().
+        frame_lidar = ttk.Labelframe(self.frame_comm, text="Lidar swarm", style="Section.TLabelframe", padding=5)
+        frame_lidar.pack(side=tk.LEFT, padx=10, pady=10)
+        self.swarm_behaviour_var = tk.StringVar(value=SWARM_BEHAVIOURS[0])
+        self.swarm_spacing_var = tk.StringVar(value="60")
+        self.swarm_heading_var = tk.StringVar(value="0")
+        self.btn_swarm = ttk.Button(frame_lidar, text="Go", width=4, command=self._trigger_swarm)
+        self.swarm_widgets = [
+            ttk.Combobox(frame_lidar, textvariable=self.swarm_behaviour_var, values=SWARM_BEHAVIOURS, state="readonly", width=10),
+            ttk.Label(frame_lidar, text="Spacing (px):", font=FONT_TEXT),
+            ttk.Spinbox(frame_lidar, from_=40, to=300, increment=5, textvariable=self.swarm_spacing_var, width=4),
+            ttk.Label(frame_lidar, text="Heading (°):", font=FONT_TEXT),
+            ttk.Spinbox(frame_lidar, from_=0, to=359, increment=15, wrap=True, textvariable=self.swarm_heading_var, width=4),
+            self.btn_swarm,
+        ]
+        for w in self.swarm_widgets:
+            w.pack(side=tk.LEFT, padx=(5, 2), pady=4)
+            w.state(["disabled"])
 
     def _build_extra_panels(self):
         """Builds the Shape panels inside the Formation tab."""
@@ -385,11 +422,11 @@ class DashboardUI:
         frame_pid_info = ttk.Frame(self.frame_robot)
         frame_pid_info.pack(side=tk.LEFT, padx=10, fill=tk.Y)
 
-        # Telemetry: measured value next to the setpoint the robot is currently chasing
+        # Telemetry: measured value next to the objective the robot is currently chasing
         frame_info = ttk.Labelframe(frame_pid_info, text="Telemetry", style="Section.TLabelframe", padding=5)
         frame_info.pack(side=tk.TOP, fill=tk.X)
 
-        for col, title in ((1, "Measured"), (2, "Setpoint")):
+        for col, title in ((1, "Measured"), (2, "Objective")):
             ttk.Label(frame_info, text=title, font=FONT_LABEL, foreground="gray40", anchor="e").grid(row=0, column=col, sticky="e", padx=(12, 0))
         self.info_values = {}
         self.info_setpoints = {}
@@ -406,10 +443,16 @@ class DashboardUI:
             self.info_values[key] = value
             self.info_setpoints[key] = setpoint
 
-        # When checked, PID and Level values are sent to every robot
+        # When checked, PID, Level and safety values are sent to every robot
         self.apply_all_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(frame_pid_info, text="Apply PID & Level to all robots", variable=self.apply_all_var,
+        ttk.Checkbutton(frame_pid_info, text="Apply settings to all robots", variable=self.apply_all_var,
                         style="Bold.TCheckbutton").pack(side=tk.TOP, anchor="w", pady=(10, 5))
+        # Start of a session: the current compass value with motor 1 to the top of the video becomes the Cap
+        # and the virtual lidar's reference (for every robot with "Apply settings to all robots")
+        frame_up = ttk.Frame(frame_pid_info)
+        frame_up.pack(side=tk.TOP, anchor="w", pady=(0, 8))
+        ttk.Button(frame_up, text="Motor 1 up", command=self._trigger_motor1_up).pack(side=tk.LEFT)
+        ttk.Label(frame_up, text="sets Cap + lidar reference", font=FONT_TEXT, foreground="gray40").pack(side=tk.LEFT, padx=6)
 
         # PID gains are rarely changed: hidden behind a clickable header
         self.lbl_pid_toggle = ttk.Label(frame_pid_info, text="", font=FONT_SECTION, cursor="hand2", anchor="w")
@@ -423,6 +466,15 @@ class DashboardUI:
         self._build_pid_row(self.frame_pid, "Direction loop", ["Kp2", "Ki2", "Kd2"])
         self._build_pid_row(self.frame_pid, "Position loop", ["Kp3", "Kd3"])
         self._update_pid_toggle_label()
+
+        # Firmware safety parameters, also collapsed: pick one in the list, type its value, OK
+        self.lbl_safety_toggle = ttk.Label(frame_pid_info, text="", font=FONT_SECTION, cursor="hand2", anchor="w")
+        self.lbl_safety_toggle.pack(side=tk.TOP, fill=tk.X, pady=(8, 0))
+        self.lbl_safety_toggle.bind("<Button-1>", lambda e: self._toggle_safety_panel())
+        self.frame_safety = ttk.Frame(frame_pid_info, relief=tk.GROOVE, borderwidth=2, padding=5)
+        self.safety_visible = False
+        self._build_safety_panel(self.frame_safety)
+        self._update_safety_toggle_label()
 
     def _add_mode_title(self, parent: tk.Widget, mode: ControlState, text: str):
         label = ttk.Label(parent, text=text, font=FONT_LABEL, foreground=MODE_COLORS[mode])
@@ -451,7 +503,7 @@ class DashboardUI:
 
     def _update_pid_toggle_label(self):
         arrow = "▾" if self.pid_visible else "▸"
-        self.lbl_pid_toggle.config(text=f"{arrow} Advanced tuning (PID)")
+        self.lbl_pid_toggle.config(text=f"{arrow} PID")
 
     def _build_pid_row(self, parent: tk.Widget, title: str, params: list):
         """Generates a PID settings row."""
@@ -467,6 +519,74 @@ class DashboardUI:
             var = tk.StringVar(value="0")
             self.pid_vars[param] = var
             ttk.Spinbox(row, from_=0, to=1000, increment=0.01, textvariable=var, width=5, font=FONT_VALUE).pack(side=tk.LEFT)
+
+    def _toggle_safety_panel(self):
+        self.safety_visible = not self.safety_visible
+        if self.safety_visible:
+            self.frame_safety.pack(side=tk.TOP, fill=tk.X, after=self.lbl_safety_toggle)
+        else:
+            self.frame_safety.pack_forget()
+        self._update_safety_toggle_label()
+
+    def _update_safety_toggle_label(self):
+        arrow = "▾" if self.safety_visible else "▸"
+        self.lbl_safety_toggle.config(text=f"{arrow} Safety")
+
+    def _build_safety_panel(self, parent: tk.Widget):
+        """One dropdown for all the firmware safety parameters, then the value of the chosen one."""
+        # "deadband - Deadband" -> "deadband": the topic stays visible, it is what mosquitto_pub would use
+        self.safety_choices = {f"{p} - {label}": p for p, (label, *_rest) in SAFETY_PARAMS.items()}
+        self.safety_choice_var = tk.StringVar(value=next(iter(self.safety_choices)))
+        combo = ttk.Combobox(parent, textvariable=self.safety_choice_var, values=list(self.safety_choices),
+                             state="readonly", width=26, font=FONT_TEXT)
+        combo.pack(side=tk.TOP, fill=tk.X, pady=(4, 0))
+        combo.bind("<<ComboboxSelected>>", lambda e: self._load_safety_value())
+
+        row = ttk.Frame(parent)
+        row.pack(side=tk.TOP, fill=tk.X, pady=(6, 0))
+        self.safety_value_var = tk.StringVar()
+        self.safety_spin = ttk.Spinbox(row, textvariable=self.safety_value_var, width=7, font=FONT_VALUE)
+        self.safety_spin.pack(side=tk.LEFT)
+        self.lbl_safety_unit = ttk.Label(row, text="", font=FONT_TEXT, width=3)
+        self.lbl_safety_unit.pack(side=tk.LEFT, padx=(2, 0))
+        ttk.Button(row, text="OK", width=3, command=self._send_safety).pack(side=tk.RIGHT)
+
+        self.lbl_safety_hint = ttk.Label(parent, text="", font=FONT_TEXT, foreground="gray40")
+        self.lbl_safety_hint.pack(side=tk.TOP, anchor="w", pady=(4, 0))
+        self._load_safety_value()
+
+    def _selected_safety_param(self) -> str:
+        return self.safety_choices[self.safety_choice_var.get()]
+
+    def _load_safety_value(self):
+        """Shows the chosen parameter's last value sent to the selected robot, with its range and default."""
+        p = self._selected_safety_param()
+        _label, lo, hi, step, unit = SAFETY_PARAMS[p]
+        self.safety_spin.config(from_=lo, to=hi, increment=step)
+        self.lbl_safety_unit.config(text=unit)
+        self.lbl_safety_hint.config(text=f"Range {lo:g}–{hi:g} · default {getattr(RobotState, p):g}")
+        state = self.swarm_states.get(self.selected_robot_id.get())
+        self.safety_value_var.set(f"{getattr(state, p, getattr(RobotState, p)):g}")
+
+    def _send_safety(self):
+        p = self._selected_safety_param()
+        _label, lo, hi, _step, _unit = SAFETY_PARAMS[p]
+        text = self.safety_value_var.get()
+        try:
+            val = float(text)
+        except ValueError:
+            self.show_status(f"Invalid value for {p}: '{text}'. Nothing was sent.", "error")
+            return
+        # The firmware would clamp silently: refuse here so what is shown is what the robot uses
+        if not lo <= val <= hi:
+            self.show_status(f"{p} must be between {lo:g} and {hi:g}. Nothing was sent.", "error")
+            return
+        r_ids = self._target_robot_ids()
+        if self.on_command:
+            for r_id in r_ids:
+                self.on_command(r_id, p, val)
+        target = "all robots" if len(r_ids) > 1 else f"Nemo {r_ids[0]}"
+        self.show_status(f"{p}={val:g} sent to {target}.", "success")
 
     def _build_visualization_panel(self):
         """Builds the video display, which is also the targeting area (click = target)."""
@@ -498,6 +618,16 @@ class DashboardUI:
         self.lbl_pic.pack(side=tk.LEFT, padx=5)
         self._update_picture_label()
         ttk.Button(frame_pic, text="Snapshot", command=self._take_snapshot).pack(side=tk.LEFT)
+
+        # Trial recording: camera + lidar map side by side, with a log of the swarm (Videos/)
+        frame_rec = ttk.Frame(self.frame_vis)
+        frame_rec.pack(pady=(5, 0))
+        self.btn_video = ttk.Button(frame_rec, text="Record video", command=self._toggle_video)
+        self.btn_video.pack(side=tk.LEFT)
+        self.lbl_video = ttk.Label(frame_rec, text="Not recording", font=FONT_LABEL, foreground="gray40", width=14)
+        self.lbl_video.pack(side=tk.LEFT, padx=5)
+        self.map_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frame_rec, text="Lidar map", variable=self.map_var, command=self._toggle_map).pack(side=tk.LEFT)
 
     # ==========================================
     # PRIVATE METHODS (inputs)
@@ -556,6 +686,69 @@ class DashboardUI:
         if self.on_command:
             self.on_command(r_id, "state", float(ControlState.CALIBRATE.value))
         self.show_status(f"Compass calibration started on Nemo {r_id}.")
+
+    def _trigger_motor1_up(self):
+        """Start of a session: the robot (or every robot, with "Apply settings to all robots") is placed
+        with its motor 1 to the top of the video. Its current compass value becomes, for this session,
+        its Cap (it keeps that orientation) and its reference for the virtual lidar (heading on the video)."""
+        now = time.time()
+        done, missing = [], []
+        for r_id in self._target_robot_ids():
+            state = self.swarm_states.get(r_id)
+            if state is None or now - state.last_telemetry > FRESH_S:
+                missing.append(r_id)   # no fresh compass value: nothing would be right
+                continue
+            value = state.measured_orientation % 360
+            self.compass_up[r_id] = value
+            if self.on_command:
+                self.on_command(r_id, "desired_orientation", value)
+            if self.on_compass_up:
+                self.on_compass_up(r_id, value)
+            done.append(f"Nemo {r_id}: {value:.0f}°")
+            if r_id == self.selected_robot_id.get():
+                self.cap_var.set(f"{value:.0f}")
+        if missing:
+            names = ", ".join(f"Nemo {i}" for i in missing)
+            self.show_status(f"Motor 1 up: no fresh compass value for {names}, not set." +
+                             (f" Set: {', '.join(done)}." if done else ""), "error")
+        else:
+            self.show_status(f"Motor 1 up set (Cap and lidar reference): {', '.join(done)}.", "success")
+
+    def enable_swarm_mode(self):
+        """Called in simulation: the simulated robots run the lidar swarm controller (state 5)."""
+        for w in self.swarm_widgets:
+            w.state(["!disabled"])
+            if isinstance(w, ttk.Combobox):
+                w.state(["readonly"])
+
+    def _trigger_swarm(self):
+        """Sends the swarm behaviour, spacing (camera px) and flock heading (°, same frame as the compass),
+        then puts every robot in lidar swarm mode. Clicking again with new values updates robots already in swarm mode.
+        Speed comes from the Level slider, heading hold from the Cap and the orientation PID."""
+        try:
+            spacing = float(self.swarm_spacing_var.get())
+            heading = float(self.swarm_heading_var.get()) % 360
+            if not 10 <= spacing <= 1000:
+                raise ValueError
+        except ValueError:
+            self.show_status("Swarm spacing must be a number of px (10-1000) and heading a number of degrees.", "error")
+            return
+        behaviour = SWARM_BEHAVIOURS.index(self.swarm_behaviour_var.get())
+        r_ids = list(self.robot_ids)
+        if self.on_command:
+            for r_id in r_ids:
+                self.on_command(r_id, "swarm_behaviour", float(behaviour))
+                self.on_command(r_id, "swarm_spacing", spacing)
+                self.on_command(r_id, "swarm_heading", heading)
+                self.on_command(r_id, "state", float(ControlState.SWARM.value))
+        who = "all robots" if len(r_ids) > 1 else f"Nemo {r_ids[0]}"
+        unset = [i for i in r_ids if i not in self.compass_up]
+        if self.require_compass_up and unset:
+            names = ", ".join(f"Nemo {i}" for i in unset)
+            self.show_status(f"Swarm sent, but {names} will not move: no 'Motor 1 up' reference this session.", "warning")
+            return
+        # The robots only move if swarm_node.py runs: it turns their scans into commands
+        self.show_status(f"Swarm '{self.swarm_behaviour_var.get()}' sent to {who} (needs swarm_node.py, and virtual_lidar.py without lidar).")
 
     def _target_robot_ids(self) -> list:
         """Robots that PID / Level settings apply to: all of them, or only the selected one."""
@@ -811,6 +1004,7 @@ class DashboardUI:
             if hasattr(state, 'desired_orientation'):
                 self.cap_var.set(str(state.desired_orientation))
         self._load_pid_values()
+        self._load_safety_value()
 
     def _load_pid_values(self):
         """Fills the PID fields with the gains stored for the selected robot."""
@@ -819,6 +1013,49 @@ class DashboardUI:
             return
         for param, var in self.pid_vars.items():
             var.set(f"{getattr(state, param, 0.0):g}")
+
+    def _toggle_video(self):
+        want = not self.video_on
+        ok = self.on_video_toggle(want) if self.on_video_toggle else False
+        if want and not ok:
+            self.show_status("Video recording could not start (see the terminal).", "error")
+            return
+        self.video_on = want
+        self.btn_video.config(text="Stop video" if want else "Record video")
+        self.lbl_video.config(text="● Recording" if want else "Not recording",
+                              foreground="#c62828" if want else "gray40")
+
+    def show_video_saved(self, summary: dict):
+        """Called by main.py when a recording is closed."""
+        self.show_status(f"Video saved: {summary['video']} ({summary['duration_s']} s) and log {summary['log']}.", "success")
+
+    def _toggle_map(self):
+        if self.map_var.get():
+            self.map_window = tk.Toplevel(self.root)
+            self.map_window.title("Lidar map")
+            self.map_label = tk.Label(self.map_window, bg="black")
+            self.map_label.pack()
+            self.map_window.protocol("WM_DELETE_WINDOW", self._close_map)
+        else:
+            self._close_map()
+            return
+        if self.on_map_toggle:
+            self.on_map_toggle(True)
+
+    def _close_map(self):
+        self.map_var.set(False)
+        if self.map_window is not None:
+            self.map_window.destroy()
+            self.map_window = None
+        if self.on_map_toggle:
+            self.on_map_toggle(False)
+
+    def update_map_image(self, rgb: np.ndarray):
+        """Shows a new lidar map image in its window (Tk thread)."""
+        if self.map_window is None:
+            return
+        self.map_photo = ImageTk.PhotoImage(image=Image.fromarray(rgb))
+        self.map_label.config(image=self.map_photo)
 
     def _toggle_picture(self):
         self.pic_on = not self.pic_on
@@ -838,6 +1075,21 @@ class DashboardUI:
         if self.on_snapshot_request:
             self.on_snapshot_request()
         self.show_status("Snapshot requested.")
+
+    def set_helpers(self, names: list):
+        """Shows one indicator per helper program in the status bar."""
+        for name in names:
+            label = tk.Label(self.frame_helpers, text=f"● {name}", font=FONT_TEXT, fg="gray50", padx=6)
+            label.pack(side=tk.LEFT)
+            self.helper_labels[name] = label
+
+    def update_helpers(self, status: dict):
+        """status: name -> None while running, else its exit code. Green running, red stopped."""
+        for name, code in status.items():
+            label = self.helper_labels.get(name)
+            if label is not None:
+                label.config(fg="#2e7d32" if code is None else "#c62828",
+                             text=f"● {name}" if code is None else f"● {name} (stopped)")
 
     def show_status(self, message: str, level: str = "info"):
         """Shows a message in the status bar. level: info, success, warning or error."""
@@ -995,21 +1247,13 @@ class DashboardUI:
             self.info_setpoints["pos"].config(text="")
 
     def update_video_frame(self, rgb_frame: np.ndarray):
-        try:
-            self.video_queue.put_nowait(rgb_frame)
-        except queue.Full:
-            pass
+        """Shows a camera frame right away (Tk thread). Called for every new camera frame (about
+        30 per second): displaying one costs about 1 ms. It used to wait for the 100 ms refresh loop
+        of the cards, so the video was shown at 10 frames per second at most."""
+        self.photo = ImageTk.PhotoImage(image=Image.fromarray(rgb_frame))
+        self.canvas_video.itemconfig(self.img_id, image=self.photo)
 
     def _start_refresh_loop(self):
-        try:
-            while True:
-                rgb_frame = self.video_queue.get_nowait()
-                img = Image.fromarray(rgb_frame)
-                self.photo = ImageTk.PhotoImage(image=img)
-                self.canvas_video.itemconfig(self.img_id, image=self.photo)
-        except queue.Empty:
-            pass
-
         self._refresh_connection_labels()
 
         now = time.time()

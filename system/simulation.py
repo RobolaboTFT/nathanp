@@ -1,11 +1,20 @@
 import pygame
 import math
+import random
 import sys
+import time
 import json
+import os
 from collections import deque
 import paho.mqtt.client as mqtt
 
-from core.robot import robot_ids_from_config
+from core.robot import robot_ids_from_config, ControlState
+from core.helpers import exit_if_orphaned
+from core.swarm import perceive
+from core.lidar import cast_scan, scan_message as lidar_message
+
+# Relative paths (config.json, ...) are resolved from this folder, whatever the launch directory
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 # --- Visual variables ---
 POOL_COLOR = (176, 226, 255)
@@ -39,6 +48,22 @@ ROBOT_RESTITUTION = 0.1     # bounciness of robot/robot contacts (0 = no bounce,
 WALL_RESTITUTION = 0.1      # bounciness of walls and pool edges
 BOUNCE_MIN_SPEED = 5.0      # px/s, slower impacts do not bounce (avoids jitter at rest)
 COLLISION_ITERATIONS = 4    # contact passes per frame (stabilizes dense swarms)
+
+# --- Simulated 2D lidar: one per robot, spinning at its center just above the water (like an LD06) ---
+LIDAR_RAYS = 360            # rays per turn (1° resolution)
+LIDAR_RATE_HZ = 10          # full scans per second
+LIDAR_MAX_RANGE = 400.0     # px, farther surfaces return no echo
+LIDAR_NOISE_STD = 1.0       # px, gaussian noise added to each range
+LIDAR_DROPOUT = 0.01        # probability that a ray returns no echo (spray, reflections on the water)
+
+# --- Swarm state (5): commands come from swarm_node.py, exactly like on the real robots ---
+SWARM_CMD_TIMEOUT = 1.5     # s, older commands are dropped (thrust 0), same as SWARM_CMD_TIMEOUT_MS in the firmware
+CLOCK = time.monotonic      # time source of the swarm commands (replaced by simulated time in tests)
+
+# --no-lidar: the simulated robots have no lidar, like the real ones today. The simulator then only
+# publishes what the camera and the compass give (x_pos, y_pos, measured_orientation), and
+# virtual_lidar.py builds the scans from those positions, exactly as it does with the real camera.
+SIM_LIDAR = "--no-lidar" not in sys.argv
 
 # --- Colors matching the UI palette (Nemo 1, 2, 3...), reused from the start beyond 10 robots ---
 ROBOT_PALETTE = [
@@ -127,6 +152,14 @@ class RobotPhysique:
         self.prey = -1.0
         self.computed_direction = 0.0
 
+        # --- Lidar: latest scan (px, None = no echo), ray k points at heading + k * 360/LIDAR_RAYS degrees ---
+        self.scan = None
+        self.scan_points = []  # screen positions of the echoes, for drawing
+        self.scan_area = []    # outline of the area seen by the lidar, for drawing
+        self.perception = None # what perceive() makes of the last scan: only drawn (key L), not used to control
+        # Last command of the swarm node (Nemo{i}/swarm_cmd): direction in degrees in the robot frame, thrust 0..1
+        self.swarm_cmd = None  # (direction_deg, thrust, CLOCK() at reception)
+
     def reset_val(self):
         """Reset memory errors."""
         self.integral = 0.0
@@ -149,6 +182,7 @@ class RobotPhysique:
         self.reset_val()   # Empty the PID memory for a fresh start
         self.prex = -1.0
         self.prey = -1.0
+        self.swarm_cmd = None
     
     def update_PID(self, dt):
         """Exact PID control loop in arduino"""
@@ -243,11 +277,37 @@ class RobotPhysique:
             self.previouserror = headingerror
             self.previous_position_error = distance
 
+        # State 5: Swarm. Same as the firmware: applies the last command of the swarm node
+        # (swarm_node.py, which only sees the scans and the compass), thrust 0 if it is too old.
+        elif self.state == ControlState.SWARM:
+            if self.swarm_cmd is None or CLOCK() - self.swarm_cmd[2] > SWARM_CMD_TIMEOUT:
+                dir_theta, thrust = 0.0, 0.0
+            else:
+                dir_theta, thrust = math.radians(self.swarm_cmd[0]), self.swarm_cmd[1]
+
+            # Hold the heading set by the dashboard (Cap), like in state 0
+            headingerror = (self.desired_orientation - measured_orientation + 180) % 360 - 180
+            self.integral += headingerror * dt
+            pid_cap = headingerror * self.Kp1 + self.integral * self.Ki1 + (headingerror - self.previouserror) * self.Kd1 / dt
+            self.previouserror = headingerror
+
+            # Same motor mixing as state 0, with the direction in the robot frame
+            F1 = (2 * math.cos(dir_theta) / math.sqrt(3)) * thrust + pid_cap
+            F2 = (-(math.cos(dir_theta) + math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3)) * thrust + pid_cap
+            F3 = (-(math.cos(dir_theta) - math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3)) * thrust + pid_cap
+            self.M1 = 90 + F1 * 90 * math.sqrt(3) / 2 * self.level
+            self.M2 = 90 + F2 * 90 * math.sqrt(3) / 2 * self.level
+            self.M3 = 90 + F3 * 90 * math.sqrt(3) / 2 * self.level
+
         # State 3: Stop
         elif self.state == 3:
             self.M1 = 90.0
             self.M2 = 90.0
             self.M3 = 90.0
+
+        # Unknown state: stop, like the firmware (never keep the last command)
+        elif self.state not in (0, 1, 2):
+            self.M1 = self.M2 = self.M3 = 90.0
 
         # Motor commands are limited to [0,180]
         self.M1 = max(0.0, min(180.0, self.M1))
@@ -354,6 +414,42 @@ def push_out_of_walls(r):
             e = 0.0 if -into < BOUNCE_MIN_SPEED else WALL_RESTITUTION
             r.vx -= (1 + e) * into * nx
             r.vy += (1 + e) * into * ny
+
+
+def lidar_scan(robot, robots_dict, noise=True):
+    """Simulates one full turn of the robot's lidar (core/lidar.py). It sees the pool edges, the walls
+    and the other active robots, but not itself. Returns LIDAR_RAYS ranges in px (None = no echo),
+    ray k pointing at heading + k * 360 / LIDAR_RAYS degrees (counterclockwise, like the robot angle)."""
+    others = [(o.x, o.y) for o in robots_dict.values() if o.is_active and o is not robot]
+    return cast_scan((robot.x, robot.y), robot.angle, (0, 0, WIDTH, HEIGHT),
+                     [(w.left, w.top, w.right, w.bottom) for w in WALLS], others, ROBOT_RADIUS,
+                     LIDAR_RAYS, LIDAR_MAX_RANGE,
+                     LIDAR_NOISE_STD if noise else 0.0, LIDAR_DROPOUT if noise else 0.0)
+
+
+def update_lidars(robots_dict):
+    """New scan for every active robot, what it recognises in it (drawn with key L), and the echo
+    positions on screen for drawing. The scans are published; the swarm node does the control."""
+    for r in robots_dict.values():
+        if not r.is_active:
+            r.scan, r.scan_points, r.scan_area, r.perception = None, [], [], None
+            continue
+        r.scan = lidar_scan(r, robots_dict)
+        r.perception = perceive(r.scan, 2 * math.pi / LIDAR_RAYS, ROBOT_RADIUS)
+        heading = math.radians(r.angle)
+        r.scan_points, r.scan_area = [], []
+        for k, d in enumerate(r.scan):
+            a = heading + 2 * math.pi * k / LIDAR_RAYS
+            reach = LIDAR_MAX_RANGE if d is None else d
+            p = (r.x + reach * math.cos(a), r.y - reach * math.sin(a))
+            r.scan_area.append(p)  # outline of what the robot can see (max range where no echo)
+            if d is not None:
+                r.scan_points.append(p)
+
+
+def scan_message(scan):
+    """JSON payload for Nemo{i}/scan (core/lidar.py), ranges converted to camera px like x_pos / y_pos."""
+    return lidar_message(scan, LIDAR_MAX_RANGE, FRAME_W / WIDTH)
 
 
 class HandDrag:
@@ -504,6 +600,10 @@ def on_message(client, userdata, msg):
                 target_robot = robots[r_id]
                 param = parts[1]
                 payload = msg.payload.decode('utf-8')
+                if param == "swarm_cmd":   # "direction_deg,thrust" from swarm_node.py, as on the real robots
+                    direction, thrust = (float(v) for v in payload.split(","))
+                    target_robot.swarm_cmd = (direction, min(1.0, max(0.0, thrust)), CLOCK())
+                    return
                 val = float(payload)
                 
                 if hasattr(target_robot, param):
@@ -529,7 +629,7 @@ def on_message(client, userdata, msg):
 def main():
     pygame.init()
     screen = pygame.display.set_mode((WIDTH, HEIGHT))
-    pygame.display.set_caption(f"Nemo Simulator - {len(robots)} Robots")
+    pygame.display.set_caption(f"Nemo Simulator - {len(robots)} Robots" + ("" if SIM_LIDAR else " - no lidar (virtual_lidar.py)"))
     clock = pygame.time.Clock()
     font = pygame.font.SysFont("Arial", 16, bold=True)
 
@@ -553,9 +653,13 @@ def main():
         buttons[i] = pygame.Rect(10 + (k % per_row) * 70, 10 + (k // per_row) * 40, 60, 30)
 
     hand = HandDrag()
-    hint = font.render("Drag a robot to move it  |  R: reset positions", True, (60, 60, 60))
+    hint = font.render("Drag a robot to move it  |  R: reset positions  |  L: show lidar", True, (60, 60, 60))
+    show_lidar = True
+    last_scan_time = 0
+    lidar_layer = pygame.Surface((WIDTH, HEIGHT), pygame.SRCALPHA)
 
     while running:
+        exit_if_orphaned()   # started by the dashboard, which is gone
         for event in pygame.event.get():
             if event.type == pygame.QUIT:
                 running = False
@@ -564,6 +668,8 @@ def main():
                     hand.robot = None
                     for r in robots.values():
                         r.reset_position()
+                elif event.key == pygame.K_l:
+                    show_lidar = not show_lidar
             # --- Click detection: robot buttons first, otherwise pick up the robot under the cursor ---
             elif event.type == pygame.MOUSEBUTTONDOWN and event.button == 1:
                 clicked = [r_id for r_id, rect in buttons.items() if rect.collidepoint(event.pos)]
@@ -590,8 +696,17 @@ def main():
         hand.hold()
         handle_walls(robots)  # last, so nothing (collision, hand) can leave a robot inside a wall
 
-        # MQTT publish every 50ms
         current_time = pygame.time.get_ticks()
+
+        # Lidar scans at LIDAR_RATE_HZ, published on Nemo{i}/scan (unless --no-lidar)
+        if SIM_LIDAR and current_time - last_scan_time >= 1000 / LIDAR_RATE_HZ:
+            update_lidars(robots)
+            for r_id, r in robots.items():
+                if r.scan is not None:
+                    client.publish(f"Nemo{r_id}/scan", scan_message(r.scan))
+            last_scan_time = current_time
+
+        # MQTT publish every 50ms
         if current_time - last_pub_time > 50:
             for r_id, r in robots.items():
                 if r.is_active:  # Publish only for active robots
@@ -612,7 +727,32 @@ def main():
         screen.fill(POOL_COLOR)
         for wall in WALLS:
             pygame.draw.rect(screen, WALL_COLOR, wall)
-        
+
+        # --- Lidar: translucent area seen by each robot, then one dot per echo (darker robot color) ---
+        if show_lidar:
+            for r in robots.values():
+                if len(r.scan_area) > 2:
+                    lidar_layer.fill((0, 0, 0, 0))
+                    pygame.draw.polygon(lidar_layer, (*r.color, 45), r.scan_area)
+                    screen.blit(lidar_layer, (0, 0))
+            for r in robots.values():
+                dot = tuple(c * 3 // 5 for c in r.color)
+                for px, py in r.scan_points:
+                    pygame.draw.circle(screen, dot, (int(px), int(py)), 2)
+
+        # --- What each robot believes about its neighbours: a ring where it thinks each one is.
+        # (Its own pose is only used here to draw the belief on screen.) ---
+        if show_lidar:
+            for r in robots.values():
+                if r.perception is None:
+                    continue
+                heading = math.radians(r.angle)
+                ring = tuple(c * 3 // 5 for c in r.color)
+                for n in r.perception.neighbours:
+                    a = heading + n.bearing
+                    nx, ny = r.x + n.distance * math.cos(a), r.y - n.distance * math.sin(a)
+                    pygame.draw.circle(screen, ring, (int(nx), int(ny)), ROBOT_RADIUS + 6, 2)
+
         # --- Draw active robots ---
         for r in robots.values():
             if r.is_active:

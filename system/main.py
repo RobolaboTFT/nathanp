@@ -8,6 +8,7 @@ import time
 import sys
 import math                  
 import threading
+import signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np           
 from scipy.optimize import linear_sum_assignment  
@@ -16,6 +17,12 @@ from core.robot import RobotState, ControlState, robot_ids_from_config
 from network.mqtt_manager import MQTTManager
 from vision.tracker import VisionTracker
 from ui.dashboard import DashboardUI
+from core.helpers import Helper, HelperProcesses
+from vision.swarm_map import SwarmMap
+from vision.recorder import TrialRecorder, place_in_panel, PANEL_W, PANEL_H
+
+# Relative paths (config.json, best9.pt, ...) are resolved from this folder, whatever the launch directory
+os.chdir(os.path.dirname(os.path.abspath(__file__)))
 
 # Configuration du logging
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(name)s - %(levelname)s - %(message)s')
@@ -25,9 +32,13 @@ class SwarmOrchestrator:
     """
     Orchastrator : links vision, network, GUI, and in-memory robot states.
     """
-    def __init__(self, simulation: bool = False):
+    def __init__(self, simulation: bool = False, virtual_lidar_in_sim: bool = False,
+                 swarm: bool = True, helpers: bool = True):
         self.simulation = simulation
         self.config = self._load_config()
+        self.helpers = HelperProcesses(self._helper_list(simulation, virtual_lidar_in_sim, swarm) if helpers else [],
+                                       workdir=os.path.dirname(os.path.abspath(__file__)))
+        self._shut_down = False
         
         # 1. Initialization : stagte of the swarm robots
         self.swarm_states: Dict[int, RobotState] = {i: RobotState(robot_id=i) for i in robot_ids_from_config(self.config)}
@@ -45,11 +56,44 @@ class SwarmOrchestrator:
         # Shared coordinate frame (16:9 like the camera): robot positions, targets and video use it
         frame_cfg = self.config.get("frame", {"width": 640, "height": 360})
         frame_size = (frame_cfg["width"], frame_cfg["height"])
-        self.vision = VisionTracker(display_width=frame_size[0], display_height=frame_size[1])
+        # Optional key "vision" of config.json: {"device": "auto" | "mps" | "cpu"}
+        vision_cfg = self.config.get("vision", {})
+        video = sys.argv[sys.argv.index("--video") + 1] if "--video" in sys.argv[:-1] else None
+        self.vision = VisionTracker(display_width=frame_size[0], display_height=frame_size[1],
+                                    device=vision_cfg.get("device", "auto"), source=video)
         self.ui = DashboardUI(self.root, self.swarm_states, frame_size)
         self.ui.set_broker(network_cfg["broker_ip"], network_cfg["broker_port"])
         if self.simulation:
             self.ui.set_position_source("sim")
+        # Lidar swarm controls: always in simulation; with the real robots only once their firmware
+        # knows state 5 (older firmware keeps its last motor command): set "swarm": {"real_robots": true}
+        if self.simulation or self.config.get("swarm", {}).get("real_robots", False):
+            self.ui.enable_swarm_mode()
+        if not self.simulation:
+            # Same free space between the hulls as the simulator's default (60 px for robots 33 px wide):
+            # the real robots, thrusters included, are 53 px wide ("robot_radius" 40 in config.json)
+            self.ui.swarm_spacing_var.set("80")
+        self.ui.set_helpers([h.name for h in self.helpers.helpers])
+        # With the camera, the virtual lidar needs each robot's "Motor 1 up" reference of the session
+        self.compass_up: Dict[int, float] = {}
+        self.ui.require_compass_up = not simulation and any(h.script == "virtual_lidar.py" for h in self.helpers.helpers)
+
+        # Lidar map (window and right half of the trial video) and trial recorder
+        vl_cfg, swarm_cfg = self.config.get("virtual_lidar", {}), self.config.get("swarm", {})
+        k = swarm_cfg.get("brain_per_scan_unit", 960 / frame_size[0])
+        # In simulation the walls of the simulator are shown even if config.json does not list them
+        walls = list(vl_cfg.get("walls", []))
+        if simulation and not walls:
+            walls = [[313.33, 0, 326.67, 130], [313.33, 230, 326.67, 360]]
+        radius = 25.0 if simulation else swarm_cfg.get("robot_radius", 25.0)   # the simulated robots keep their size
+        self.swarm_map = SwarmMap(list(self.swarm_states), frame_size, radius / k,
+                                  pool=vl_cfg.get("pool"), walls=walls,
+                                  heading_sign=1.0 if vl_cfg.get("heading_sign", 1) >= 0 else -1.0, sim=simulation)
+        self.recorder = TrialRecorder()
+        self.latest_raw_frame = None
+        self.latest_ui_frame = None     # last annotated frame from the vision thread, for the interface
+        self._shown_ui_frame = None
+        self.map_window_open = False
 
         self.is_recording_pictures = False
         self.snapshot_requested = False  # save only the next frame
@@ -62,6 +106,21 @@ class SwarmOrchestrator:
 
         # 3. Wiring of events between subsystems (callbacks)
         self._wire_events()
+
+    def _helper_list(self, simulation: bool, virtual_lidar_in_sim: bool, swarm: bool) -> list:
+        """Programs to start with the dashboard (see the options at the end of this file)."""
+        helpers = []
+        if simulation:
+            helpers.append(Helper("simulator", "simulation.py", ["--no-lidar"] if virtual_lidar_in_sim else []))
+        if swarm:
+            # No lidar on the real robots yet: their scans are built from the camera, unless
+            # config.json says "virtual_lidar": {"enabled": false}
+            real_virtual = self.config.get("virtual_lidar", {}).get("enabled", True)
+            if (simulation and virtual_lidar_in_sim) or (not simulation and real_virtual):
+                helpers.append(Helper("virtual lidar", "virtual_lidar.py", ["--sim"] if simulation else []))
+            # --sim: the simulated robots push exactly along their heading (no thrust offset)
+            helpers.append(Helper("swarm node", "swarm_node.py", ["--sim"] if simulation else []))
+        return helpers
 
     def _load_config(self) -> Dict[str, Any]:
         """Charge le fichier de configuration avec une valeur par défaut sécurisée."""
@@ -80,6 +139,7 @@ class SwarmOrchestrator:
         self.mqtt.on_telemetry_received = self._handle_telemetry
         self.mqtt.on_connection_change = self.ui.set_connection_status
         self.mqtt.on_calibration_result = self._handle_calibration_result
+        self.mqtt.on_json_received = lambda r, kind, data: self.swarm_map.on_json(r, kind, data)
         
         # UI > Network
         self.ui.on_command = self._handle_ui_command
@@ -87,6 +147,9 @@ class SwarmOrchestrator:
         self.ui.on_picture_toggle = self._handle_picture_toggle
         self.ui.on_snapshot_request = self._handle_snapshot_request
         self.ui.on_window_close = self.shutdown
+        self.ui.on_compass_up = self._handle_compass_up
+        self.ui.on_video_toggle = self._handle_video_toggle
+        self.ui.on_map_toggle = self._handle_map_toggle
         self.ui.on_optimized_shape_request = self._handle_optimized_shape_request
         
         # Vision > Network & UI
@@ -112,6 +175,10 @@ class SwarmOrchestrator:
             # (With the camera, these topics are only the echo of our own publications.)
             elif self.simulation and param in ("x_pos", "y_pos"):
                 state.last_detection = time.time()
+            # Lidar map: compass, state and swarm settings (our own commands come back too), positions
+            self.swarm_map.update_value(robot_id, param, value)
+            if param == "y_pos":   # x_pos then y_pos: the pair is complete
+                self.swarm_map.update_position(robot_id, state.x_pos, state.y_pos)
 
     def _handle_calibration_result(self, robot_id: int, payload: str):
         """A robot finished its compass auto-calibration. Save the new values in config.json.
@@ -147,9 +214,12 @@ class SwarmOrchestrator:
             robots = self.config.get("robots", {})
             robot_lines = ",\n".join(f"    {json.dumps(mac)}: {json.dumps(info)}" for mac, info in robots.items())
             network = json.dumps(self.config.get("network", {}), indent=2).replace("\n", "\n  ")
+            frame = json.dumps(self.config.get("frame", {"width": 640, "height": 360}))
+            # Any other key (swarm, virtual_lidar...) is written back unchanged, one per line
+            others = "".join(f',\n  {json.dumps(k)}: {json.dumps(v)}' for k, v in self.config.items()
+                             if k not in ("network", "frame", "robots"))
             with open("config.json", "w") as f:
-                frame = json.dumps(self.config.get("frame", {"width": 640, "height": 360}))
-                f.write(f'{{\n  "network": {network},\n  "frame": {frame},\n  "robots": {{\n{robot_lines}\n  }}\n}}\n')
+                f.write(f'{{\n  "network": {network},\n  "frame": {frame},\n  "robots": {{\n{robot_lines}\n  }}{others}\n}}\n')
         except Exception as e:
             logger.error(f"Failed to save config.json: {e}")
 
@@ -158,6 +228,57 @@ class SwarmOrchestrator:
         if robot_id in self.swarm_states:
             self.swarm_states[robot_id].update_parameter(param, value)
         self.mqtt.publish(f"Nemo{robot_id}/{param}", value)
+
+    def _handle_compass_up(self, robot_id: int, value: float):
+        """'Motor 1 up' clicked: the compass value of this robot with motor 1 to the top of the video.
+        Kept for the session only (it changes between sessions) and sent to the virtual lidar."""
+        self.compass_up[robot_id] = value
+        self.swarm_map.set_compass_up(robot_id, value)
+        self.mqtt.publish(f"Nemo{robot_id}/compass_up", value)
+        logger.info(f"Nemo{robot_id}: motor 1 up at compass {value:.1f}°")
+
+    # ==========================================
+    # TRIAL VIDEO AND LIDAR MAP
+    # ==========================================
+
+    def _handle_video_toggle(self, start: bool) -> bool:
+        if start:
+            return self.recorder.start()
+        summary = self.recorder.stop()
+        if summary:
+            self.ui.show_video_saved(summary)
+        return True
+
+    def _handle_map_toggle(self, opened: bool):
+        self.map_window_open = opened
+
+    def _video_frame(self):
+        """Raw camera on the left, lidar map on the right (both 960x540, same framing)."""
+        left = place_in_panel(self.latest_raw_frame, PANEL_W, PANEL_H,
+                              "No camera (simulation)" if self.simulation else "No camera image")
+        right = self.swarm_map.render(PANEL_W, PANEL_H, self.recorder.started)
+        return np.hstack((left, right))
+
+    def _trial_log(self) -> dict:
+        snap = self.swarm_map.snapshot()
+        for r_id, robot in snap["robots"].items():
+            if r_id in self.swarm_states:
+                robot["state"] = self.swarm_states[r_id].state.name
+        return snap
+
+    def _media_loop(self):
+        """Every 25 ms: frames due for the recording, and the map window 20 times per second
+        (render 2 ms + display 2.3 ms)."""
+        try:
+            self.recorder.tick(self._video_frame, self._trial_log)
+            self._media_count = getattr(self, "_media_count", 0) + 1
+            if self.map_window_open and self._media_count % 2 == 0:
+                rec = self.recorder.started if self.recorder.active else None
+                bgr = self.swarm_map.render(PANEL_W, PANEL_H, rec)
+                self.ui.update_map_image(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+        except Exception as e:
+            logger.error(f"Lidar map / video: {e}")
+        self.root.after(25, self._media_loop)
 
     def _handle_connect_request(self, ip: str, port: int):
         """Receive a connection request from the UI."""
@@ -172,15 +293,18 @@ class SwarmOrchestrator:
             self.swarm_states[robot_id].x_pos = x
             self.swarm_states[robot_id].y_pos = y
             self.swarm_states[robot_id].last_detection = time.time()
+            self.swarm_map.update_position(robot_id, x, y)
             # 2. Send to the robot via MQTT for its own position control
             self.mqtt.publish(f"Nemo{robot_id}/x_pos", x)
             self.mqtt.publish(f"Nemo{robot_id}/y_pos", y)
 
     def _handle_frame_ready(self, rgb_frame, raw_frame):
-        """New anotated frame from the vision system is ready.
-        Send it to the UI and optionally save the raw camera frame
+        """New annotated frame from the vision system (called in the vision thread).
+        Kept for the interface, which shows it from its own thread (_video_display_loop: Tkinter
+        must only be used from its thread), and optionally saves the raw camera frame
         (no bounding boxes, full resolution) so it can be used for training."""
-        self.ui.update_video_frame(rgb_frame)
+        self.latest_ui_frame = rgb_frame
+        self.latest_raw_frame = raw_frame   # left half of the trial video
         if self.is_recording_pictures or self.snapshot_requested:
             self.snapshot_requested = False
             filename = f"Pic/img_{int(time.time() * 1000)}.png"
@@ -299,33 +423,78 @@ class SwarmOrchestrator:
     # LOOP START / STOP
     # ==========================================
 
-    def _vision_loop(self):
-        """
-        Async loop to process vision frames. 
-        This method is called every 30 ms by the Tkinter main loop.
-        """
-        self.vision.process_next_frame()
-        self.root.after(30, self._vision_loop)
+    def _video_display_loop(self):
+        """Every 10 ms: shows the last camera frame if it is new, so each camera frame (30 per
+        second) is shown within 10 ms. The capture and YOLO run in the vision thread (VisionTracker),
+        so the positions do not wait for the interface."""
+        frame = self.latest_ui_frame
+        if frame is not None and frame is not self._shown_ui_frame:
+            self._shown_ui_frame = frame
+            self.ui.update_video_frame(frame)
+        self.root.after(10, self._video_display_loop)
+
+    def _helpers_loop(self):
+        """Every second: shows which helper programs are running, and warns once when one stops."""
+        status = self.helpers.status()
+        self.ui.update_helpers(status)
+        # Re-sent every second, so a virtual lidar that restarts gets the references back
+        for robot_id, value in self.compass_up.items():
+            self.mqtt.publish(f"Nemo{robot_id}/compass_up", value)
+        for name, code in status.items():
+            if code is not None and name not in self._reported_stops:
+                self._reported_stops.add(name)
+                self.ui.show_status(f"{name} stopped (exit code {code}), see logs/{name.replace(' ', '_')}.log", "error")
+                logger.error(f"Helper '{name}' stopped with exit code {code}")
+        self.root.after(1000, self._helpers_loop)
 
     def start(self):
         """Start the orchestrator
         If we are in a simulation, we skip the vision system"""
+        # Ctrl+C or kill in the terminal: same clean shutdown as closing the window
+        signal.signal(signal.SIGTERM, lambda *a: self.root.after(0, self.ui._handle_close))
+        signal.signal(signal.SIGINT, lambda *a: self.root.after(0, self.ui._handle_close))
+
+        self.helpers.start()
+        self._reported_stops = set()
+        self._helpers_loop()
+        self._media_loop()
+
+        # Connect to the broker right away (the Connect button stays, to change broker)
+        self.ui.show_status(f"Connecting to {self.mqtt.broker_ip}:{self.mqtt.broker_port}...")
+        self._handle_connect_request(self.mqtt.broker_ip, self.mqtt.broker_port)
+
         if self.simulation:
             logger.info("Simulation mode activated. Vision system is disabled.")
         else:
             if self.vision.start():
-                self._vision_loop()
+                self._video_display_loop()
             else:
                 logger.error("Failed to start the vision system. Interface launched without camera.")
             # Started even without camera so the phone gets an explicit error instead of a timeout
             self._start_http_server()
         
         logger.info("Lancement de l'interface graphique.")
-        self.root.mainloop()
+        self._keep_signals_alive()
+        try:
+            self.root.mainloop()
+        finally:
+            self.shutdown()  # also if the main loop ends with an error
+
+    def _keep_signals_alive(self):
+        """Python only runs signal handlers between two bytecodes: a short timer keeps the Tk
+        main loop returning to Python, so Ctrl+C is handled within 0.2 s."""
+        self.root.after(200, self._keep_signals_alive)
 
     def shutdown(self):
-        """Properly shutdown the application, stopping all the robots."""
+        """Properly shutdown the application, stopping all the robots and the helper programs."""
+        if self._shut_down:
+            return
+        self._shut_down = True
         logger.info("Application shutdown requested...")
+        self.helpers.stop()  # first, so the swarm node sends no more commands
+        summary = self.recorder.stop()   # close the video file properly
+        if summary:
+            logger.info(f"Trial video saved: {summary['video']}")
         try:
             for i in self.swarm_states:
                 self.mqtt.publish(f"Nemo{i}/state", float(ControlState.STOP.value))
@@ -338,6 +507,14 @@ class SwarmOrchestrator:
         logger.info("Complete shutdown.")
 
 if __name__ == "__main__":
-    simulation_mode = "--sim" in sys.argv
-    app = SwarmOrchestrator(simulation=simulation_mode)
+    # python3 main.py                        real robots: dashboard + virtual lidar + swarm node
+    # python3 main.py --sim                  + simulator with its own simulated lidar
+    # python3 main.py --sim --virtual-lidar  simulator without lidar + virtual lidar (rehearsal of the pool)
+    # --no-swarm    no virtual lidar / swarm node (normal control only)
+    # --no-helpers  start nothing else (programs started by hand, as before)
+    # --video FILE  a recorded video instead of the camera (test of the vision without the pool)
+    app = SwarmOrchestrator(simulation="--sim" in sys.argv,
+                            virtual_lidar_in_sim="--virtual-lidar" in sys.argv,
+                            swarm="--no-swarm" not in sys.argv,
+                            helpers="--no-helpers" not in sys.argv)
     app.start()

@@ -8,6 +8,7 @@ class ControlState(IntEnum):
     POSITION = 2
     STOP = 3
     CALIBRATE = 4
+    SWARM = 5  # lidar + compass only, no camera position (simulator only: the firmware does not know it yet)
 
 @dataclass
 class RobotState:
@@ -29,7 +30,20 @@ class RobotState:
     Ki2: float = 0.0
     Kp3: float = 0.0
     Kd3: float = 0.0
-    
+
+    # Firmware safety parameters (see SAFETY_PARAMS): defaults are the firmware's own
+    max_cmd: float = 70.0
+    slew_rate: float = 200.0
+    deadband: float = 3.0
+    reverse_pause_ms: float = 200.0
+    max_speed: float = 150.0
+    jump_margin: float = 15.0
+    relock_count: float = 5.0
+    pos_timeout_ms: float = 1000.0
+    min_move: float = 2.0
+    i_term_max: float = 0.5
+    d_filter: float = 0.2
+
     state: ControlState = ControlState.STOP
     desired_direction: float = 0.0
     desired_rotation: float = 0.0
@@ -53,6 +67,23 @@ class RobotState:
                 setattr(self, param_name, ControlState(int(value)))
             else:
                 setattr(self, param_name, value)
+
+
+# Safety parameters the firmware accepts over MQTT: topic -> (label, min, max, step, unit).
+# min/max match the clamps in onMqttMessage() of the .ino file; defaults are the RobotState fields above.
+SAFETY_PARAMS = {
+    "max_cmd":          ("Max power",       0,    90,    1,    ""),
+    "slew_rate":        ("Ramp speed",      10,   2000,  10,   "/s"),
+    "deadband":         ("Deadband",        0,    20,    0.5,  ""),
+    "reverse_pause_ms": ("Reverse pause",   0,    2000,  10,   "ms"),
+    "max_speed":        ("Max robot speed", 10,   5000,  10,   "/s"),
+    "jump_margin":      ("Jump margin",     0,    640,   1,    ""),
+    "relock_count":     ("Relock count",    1,    100,   1,    ""),
+    "pos_timeout_ms":   ("Camera timeout",  100,  10000, 100,  "ms"),
+    "min_move":         ("Min move",        0,    50,    0.5,  ""),
+    "i_term_max":       ("Integral cap",    0,    2,     0.05, ""),
+    "d_filter":         ("D filter",        0.01, 1,     0.01, ""),
+}
 
 
 def robot_ids_from_config(config: dict) -> list:

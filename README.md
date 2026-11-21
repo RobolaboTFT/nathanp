@@ -4,7 +4,7 @@
 
 NEMO is a project to design and control a swarm of small omnidirectional robots that float on the water surface. The long-term goal is to use the swarm for tasks a single robot cannot do well, such as exploration and mapping. The swarm currently has 5 identical robots, each with its own color.
 
-This repository holds the software that runs the swarm: a camera above the pool tracks every robot, a dashboard on a computer sends each one its position and target over Wi-Fi, and the robots run their own control loops to get there. It also includes a simulator to work without the hardware, and the tools to train the vision model.
+This repository holds the software that runs the swarm: a camera above the pool tracks every robot, a dashboard on a computer sends each one its position and target over Wi-Fi, and the robots run their own control loops to get there. It also includes a simulator to work without the hardware, the tools to train the vision model, and a first version of a swarm that coordinates with lidar-like distance sensing instead of camera positions (see [10](#10-lidar-swarm)).
 
 ---
 
@@ -19,8 +19,9 @@ This repository holds the software that runs the swarm: a camera above the pool 
 7. [Motion control](#7-motion-control)
 8. [MQTT reference](#8-mqtt-reference)
 9. [The simulator](#9-the-simulator)
-10. [Training a new vision model](#10-training-a-new-vision-model)
-11. [Developer guide](#11-developer-guide)
+10. [Lidar swarm](#10-lidar-swarm)
+11. [Training a new vision model](#11-training-a-new-vision-model)
+12. [Developer guide](#12-developer-guide)
 
 ---
 
@@ -78,17 +79,26 @@ graph TD
     Broker <--> R1["Nemo 1<br/>ESP32 firmware"]
     Broker <--> R2["Nemo 2 ... Nemo 5"]
     Broker <--> Sim["simulation.py<br/>(replaces camera + robots)"]
+    Broker <--> Node["swarm_node.py<br/>(lidar swarm brain)"]
+    Broker <--> VL["virtual_lidar.py<br/>(scans from camera positions)"]
 ```
+
+`main.py` starts the simulator, the swarm node and the virtual lidar itself when they are needed (see [4.2](#42-try-it-in-simulation)), so the dashboard is the only command to type.
 
 | Component      | File                                | Role                                                                                                                                                                      |
 | :------------- | :---------------------------------- | :------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | Orchestrator   | `system/main.py`                    | Entry point. Creates the other parts and connects them with callbacks. Also runs the formation solver (Hungarian algorithm) and a small HTTP server for remote snapshots. |
-| Vision tracker | `system/vision/tracker.py`          | Reads the camera, runs YOLO with ByteTrack, decides which track is which robot, and converts positions to the shared frame.                                               |
+| Vision tracker | `system/vision/tracker.py`          | Reads the camera, runs YOLO with ByteTrack, decides which track is which robot, and converts positions to the shared frame. Runs in its own thread, so positions do not wait for the interface (about 30 per second, the camera rate), and the dashboard shows every camera frame; every 5 s, `logs`/console show the positions per second and the time spent waiting for the camera, in YOLO and in the rest. YOLO runs on the Mac's GPU (MPS) when available: `"vision": {"device": "cpu"}` in `config.json` forces the CPU. `python3 main.py --video FILE` uses a recorded video instead of the camera. |
 | MQTT manager   | `system/network/mqtt_manager.py`    | Wraps `paho-mqtt`. Handles the robot handshake and turns incoming messages into telemetry callbacks.                                                                      |
 | Dashboard UI   | `system/ui/dashboard.py`            | Tkinter window. Contains no logic: each user action calls `on_command(robot_id, param, value)`.                                                                           |
 | Robot state    | `system/core/robot.py`              | `RobotState` dataclass (what the dashboard knows about each robot) and `ControlState` enum (control modes).                                                               |
 | Firmware       | `system/MQTT_Async_Nemo_Protected/` | Arduino sketch for the ESP32: Wi-Fi, MQTT, compass, control loops, ESC protection.                                                                                        |
 | Simulator      | `system/simulation.py`              | Pygame copy of the pool and robots. It speaks the same MQTT topics, so the dashboard cannot tell the difference.                                                          |
+| Swarm node     | `system/swarm_node.py`              | Lidar swarm brain of every robot in state 5: turns each robot's scan and compass into a direction and thrust (see [10](#10-lidar-swarm)).                                   |
+| Virtual lidar  | `system/virtual_lidar.py`           | While the robots have no lidar: builds each robot's scan from the camera positions and its compass.                                                                       |
+| Swarm logic    | `system/core/swarm.py`              | Robot recognition in a scan, neighbour tracking and the four swarm behaviours. Uses only a scan and a heading.                                                           |
+| Ray casting    | `system/core/lidar.py`              | Lidar ray casting, shared by the simulator and the virtual lidar.                                                                                                         |
+| Helper launcher | `system/core/helpers.py`           | Starts, watches and stops the programs that `main.py` launches.                                                                                                          |
 
 ---
 
@@ -120,19 +130,27 @@ cd system
 
 ### 4.2 Try it in simulation
 
-1. Start the simulator (first terminal, from `system/`):
-   ```bash
-   python simulation.py
-   ```
-2. Start the dashboard in simulation mode (second terminal, from `system/`, with the venv activated):
+1. Start the dashboard in simulation mode (from `system/`, with the venv activated):
    ```bash
    python main.py --sim
    ```
-   `--sim` turns off the camera and YOLO. The simulator publishes the robot positions instead.
-3. Click **Connect** in the _Swarm_ panel. The broker defaults to `localhost:1883`.
-4. Select a robot card, then raise the **Level** slider (motor power, 0–100).
-5. Click somewhere on the video area: the robot goes there (POSITION mode).
-6. Try the Formation tab: place targets and send a shape to the whole swarm.
+   `--sim` turns off the camera and YOLO and starts the simulator, which publishes the robot positions instead. The dashboard connects to the broker (`localhost:1883` by default) by itself.
+2. Select a robot card, then raise the **Level** slider (motor power, 0–100).
+3. Click somewhere on the video area: the robot goes there (POSITION mode).
+4. Try the Formation tab: place targets and send a shape to the whole swarm.
+5. Try the lidar swarm: in the **Lidar swarm** box, pick **Flock**, click **Go**, then change the heading and click **Go** again (see [10](#10-lidar-swarm)).
+
+`main.py` starts other programs with the dashboard and stops them when you close it:
+
+| Command                                  | Also starts                                                                 |
+| :--------------------------------------- | :-------------------------------------------------------------------------- |
+| `python main.py`                         | virtual lidar + swarm node (real robots, camera)                            |
+| `python main.py --sim`                   | simulator (with its simulated lidar) + swarm node                           |
+| `python main.py --sim --virtual-lidar`   | simulator without lidar + virtual lidar + swarm node (rehearsal of the pool) |
+| `--no-swarm` (add to any command)        | no virtual lidar and no swarm node                                          |
+| `--no-helpers` (add to any command)      | nothing: start the other programs by hand                                   |
+
+Their output goes to `system/logs/<name>.log`, and the status bar of the dashboard shows each of them in green while it runs, red when it stopped. Do not start a program by hand while `main.py` also starts it (use `--no-helpers`): two swarm nodes would both send commands.
 
 > The robots only move well with tuned PID gains. If a robot does nothing or spins in circles, open **Advanced tuning (PID)** and set the gains (see [7.3](#73-control-modes)).
 
@@ -174,16 +192,25 @@ Wiring used by the firmware: ESCs on GPIO 25, 26, 32; compass on I²C SDA 21 / S
 - `calib`: compass calibration `[x_offset, y_offset, x_scale, y_scale]`. You do not need to compute it by hand: use **Calibrate compass** in the dashboard (see [5](#5-using-the-dashboard)). The result is saved in this file automatically, and the previous version is kept as `config.json.bak`.
 - `network`: the dashboard and the simulator both read it. The dashboard runs on the same machine as the broker, so `localhost` is fine. You can also add `"snapshot_port"` (default 8080).
 - `frame`: do not change it (see [6.2](#62-the-shared-coordinate-frame)).
+- `swarm` and `virtual_lidar`: settings of the lidar swarm, all optional (see [10.5](#105-settings)):
+
+```json
+"swarm": {"real_robots": false, "robot_radius": 25, "brain_per_scan_unit": 1.5},
+"virtual_lidar": {"enabled": true, "heading_sign": 1, "pool": [0, 0, 640, 360], "walls": [],
+                  "rate_hz": 10, "rays": 360, "max_range": 266.67}
+```
+
+When the dashboard saves a compass calibration, it rewrites `config.json` and keeps every key.
 
 ### 4.6 Start a session with the real robots
 
 1. Set up the camera above the pool, and make sure it is the computer's camera index 0. Otherwise, change `camera_index` in `system/vision/tracker.py`.
-2. From `system/`, run `python main.py`, then click **Connect**.
-3. **Power on the robots after the dashboard is connected.** Each robot says hello once at boot. If the dashboard is not listening at that moment, the robot stays "Unassigned" (see [Troubleshooting](#12-troubleshooting)).
+2. From `system/`, run `python main.py`. It connects to the broker by itself (the status bar says so), and also starts the virtual lidar and the swarm node (`--no-swarm` to skip them).
+3. **Power on the robots after the dashboard is connected.** Each robot says hello once at boot. If the dashboard is not listening at that moment, the robot stays "Unassigned": power it off and on again.
 4. Check that each robot card shows fresh telemetry and a camera detection.
 5. Send the PID gains (**Advanced tuning**, with _Apply PID & Level to all robots_ checked), then raise **Level**.
 
-Emergency stop: the red **STOP ALL** button, or the **Space** bar. Closing the dashboard also stops every robot.
+Emergency stop: the red **STOP ALL** button, or the **Space** bar. Closing the dashboard (or Ctrl+C in its terminal) also stops every robot and the programs it started.
 
 ---
 
@@ -195,10 +222,11 @@ Emergency stop: the red **STOP ALL** button, or the **Space** bar. Closing the d
 | :-------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Robot cards           | One card per robot: current mode, whether the camera sees it, and whether telemetry is fresh. Click a card to select that robot.                                                                                                                                                                                                        |
 | Robot Control         | Commands for the selected robot. The round dial sends a direction of travel (DIRECTION mode). The rotation slider turns the robot to a heading (ORIENTATION mode). **Cap control** sets the heading to hold while moving. **Level** sets motor power (0–100). **STOP** stops the robot, and **Calibrate compass** starts a calibration. |
-| Telemetry             | Live values from the robot: heading, direction of travel, motor commands M1–M3, and position.                                                                                                                                                                                                                                           |
+| Telemetry             | Live values from the robot: heading, direction of travel, motor commands M1–M3, and position. Below, **Motor 1 up** sets the session's reference of the lidar swarm (see [10.4](#104-in-the-pool-without-lidar)).                                                                                                                       |
 | Advanced tuning (PID) | The gains of the three loops, sent with **OK**. With _Apply PID & Level to all robots_ checked, they go to every robot.                                                                                                                                                                                                                 |
-| Video & Targeting     | Annotated camera view. Green boxes are robots that are kept, grey boxes are detections that are ignored. Click to send the selected robot to that point (POSITION mode). **Record pictures** saves every frame and **Snapshot** saves the next one, both to `Pic/`. These pictures are used to train the model.                         |
-| Swarm                 | MQTT broker address and **Connect**.                                                                                                                                                                                                                                                                                                    |
+| Video & Targeting     | Annotated camera view. Green boxes are robots that are kept, grey boxes are detections that are ignored. Click to send the selected robot to that point (POSITION mode). **Record pictures** saves every frame and **Snapshot** saves the next one, both to `Pic/`. These pictures are used to train the model. **Record video** records a trial and **Lidar map** opens the lidar map in its own window (see [10.6](#106-recording-a-trial)). |
+| Swarm                 | MQTT broker address. The dashboard connects at startup; **Connect** reconnects, for example to another broker. The **Lidar swarm** box sends a swarm behaviour, a spacing and a heading to every robot with **Go** (see [10](#10-lidar-swarm)). It is enabled in simulation, and with the real robots only when `config.json` says `"swarm": {"real_robots": true}`. |
+| Status bar            | Last message on the left. On the right, one indicator per program started by `main.py`: green while it runs, red when it stopped.                                                                                                                                                                                                       |
 
 #### Formation tab
 
@@ -238,7 +266,7 @@ sequenceDiagram
 
 All positions use one frame: 640×360 (`"frame"` in `config.json`). It has the same 16:9 ratio as the camera, and 1 unit equals 2 camera pixels. The tracker, the video click, the formation canvases and the simulator all use it. Robot positions and targets travel in these units.
 
-Changing the frame changes what "1 unit" means for the robots. You would then have to retune the position gains (`Kp3`, `Kd3`), `max_speed`, and the firmware constants `JUMP_MARGIN` and `MIN_MOVE`. Leave it at 640×360.
+Changing the frame changes what "1 unit" means for the robots. You would then have to retune the position gains (`Kp3`, `Kd3`), `max_speed`, `jump_margin` and `min_move`. Leave it at 640×360.
 
 Angles: the compass heading is in degrees, 0–360. `computed_direction` is in radians.
 
@@ -247,9 +275,14 @@ Angles: the compass heading is in degrees, 0–360. `computed_direction` is in r
 These protections exist because the hardware was damaged before. Do not remove them without a good reason.
 
 - MQTT watchdog: no message for 1 s → STOP.
-- ESC protection on every command: a maximum amplitude (`max_cmd`, default 70), a deadband near neutral, a reversal guard (ramp down to neutral and wait 200 ms before changing direction), and a slew-rate limit (`slew_rate`, default 200 units/s).
-- Outlier rejection on camera positions: a jump faster than `max_speed` (default 150 units/s) is ignored. After 5 rejections in a row, the robot accepts the new position, for example when someone moved it by hand. The counter is published on `pos_rejected`.
-- PID hygiene: angle wrapping, anti-windup, filtered derivative and no derivative kick (see [7.9](#79-safety-rules-shared-by-all-the-pids)).
+- ESC protection on every command: a maximum amplitude (`max_cmd`, default 70), a deadband near neutral (`deadband`, default 3), a reversal guard (ramp down to neutral and wait `reverse_pause_ms`, default 200 ms, before changing direction), and a slew-rate limit (`slew_rate`, default 200 units/s).
+- Outlier rejection on camera positions: a jump larger than `jump_margin` + `max_speed` × time since the last position (defaults 15 units and 150 units/s) is ignored. After `relock_count` rejections in a row (default 5), the robot accepts the new position, for example when someone moved it by hand. The counter is published on `pos_rejected`.
+- Camera loss: no new position for `pos_timeout_ms` (default 1000 ms) → the robot stops translating.
+- PID hygiene: angle wrapping, anti-windup (`i_term_max`), filtered derivative (`d_filter`) and no derivative kick (see [7.9](#79-safety-rules-shared-by-all-the-pids)).
+- Unknown state: any `state` the firmware does not know sets the thrusters to neutral (before, it kept the last command).
+- Swarm commands (state 5): a `swarm_cmd` older than `swarm_cmd_timeout_ms` (default 1500 ms) → zero thrust, the heading hold keeps running.
+
+All these parameters can be changed live by publishing on `<Name>/<param>` (see [8](#8-mqtt-reference)), without reflashing. In the dashboard, open **▸ Safety** under the PID panel, pick the parameter in the list, type its value and press OK ("Apply settings to all robots" sends it to every robot). Out-of-range values are refused there. Without the dashboard, send the message by hand, for example `mosquitto_pub -h <broker> -t Nemo1/deadband -m 5`. The firmware clamps each value to a safe range. Values are not saved: the robot returns to the defaults at every reboot, so change the default in the `.ino` file to keep a setting. Neutral (90) is fixed, because the control code writes it as a literal in many places.
 
 ---
 
@@ -310,6 +343,9 @@ The `state` topic selects the mode. Python uses the names (`ControlState` in `co
 |    2    | POSITION    | Goes to (`desired_x_pos`, `desired_y_pos`) while holding the heading `desired_orientation`.           | Compass + camera | Heading `Kp1 Ki1 Kd1`, direction `Kp2 Ki2 Kd2`, speed `Kp3 Kd3` |
 |    3    | STOP        | All thrusters at neutral. This is the default at boot and after an MQTT timeout.                      | none             | none                                                            |
 |    4    | CALIBRATE   | Spins and records the compass range (see [5](#5-using-the-dashboard)). Returns to STOP at the end.    | Compass          | none                                                            |
+|    5    | SWARM       | Moves in the direction and with the thrust sent by the swarm node (`swarm_cmd`), while holding the heading `desired_orientation`. See [10](#10-lidar-swarm). | Compass (+ scans, used by the swarm node) | `Kp1 Ki1 Kd1` |
+
+Any other value stops the robot.
 
 The loop runs every 10 ms (100 Hz): read the compass, compute the commands for the current mode, apply the ESC protection, write the outputs.
 
@@ -381,13 +417,13 @@ Tune in the simulator first. Its gains are not exactly the gains of the real rob
 
 ## 8. MQTT reference
 
-All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every payload is a number sent as text, except the handshake and `calib_result`.
+All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every payload is a number sent as text, except the handshake, `calib_result`, `swarm_cmd` (two numbers) and `scan` (JSON).
 
 #### Dashboard → robot
 
 | Topic                             | Value                                                                                    |
 | :-------------------------------- | :--------------------------------------------------------------------------------------- |
-| `state`                           | 0–4, see [7.3](#73-control-modes)                                                        |
+| `state`                           | 0–5, see [7.3](#73-control-modes)                                                        |
 | `level`                           | Motor power, 0–100                                                                       |
 | `Kp1` `Ki1` `Kd1`                 | Heading PID                                                                              |
 | `Kp2` `Ki2` `Kd2`                 | Direction-of-travel PID (POSITION)                                                       |
@@ -397,8 +433,24 @@ All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every 
 | `desired_orientation`             | Heading to hold while moving, degrees                                                    |
 | `desired_x_pos` `desired_y_pos`   | Target, in the 640×360 frame                                                             |
 | `x_pos` `y_pos`                   | Current position from the camera. Always send `x` then `y`: a pair counts as one sample. |
-| `max_cmd` `slew_rate` `max_speed` | ESC and outlier-rejection tuning (see [6.3](#63-safety-layers-in-the-firmware))          |
+| `max_cmd` `slew_rate` `deadband` `reverse_pause_ms` | ESC protection (see [6.3](#63-safety-layers-in-the-firmware)). Ranges: 0–90, 10–2000 units/s, 0–20, 0–2000 ms |
+| `max_speed` `jump_margin` `relock_count` | Outlier rejection on camera positions. Ranges: 10–5000 units/s, 0–640 units, 1–100 |
+| `pos_timeout_ms` `min_move`       | Camera loss timeout (100–10000 ms) and minimum move to update the direction of travel (0–50 units) |
+| `i_term_max` `d_filter`           | Heading PID: integral cap (0–2 force units) and derivative filter (0.01–1)               |
 | `calib_duration` `calib_spin`     | Calibration length (s) and spin power                                                    |
+| `swarm_cmd`                       | Sent by the swarm node, 20 times per second in state 5: `"direction_deg,thrust"`, direction in the robot frame (0 = heading, counterclockwise), thrust 0–1 |
+| `swarm_cmd_timeout_ms`            | Age after which a swarm command is dropped (100–5000 ms, default 1500)                   |
+
+#### Dashboard → swarm node and virtual lidar
+
+The firmware ignores these topics.
+
+| Topic             | Value                                                                    |
+| :---------------- | :----------------------------------------------------------------------- |
+| `swarm_behaviour` | 0 Avoid, 1 Aggregate, 2 Disperse, 3 Flock                                |
+| `swarm_spacing`   | Wanted distance between neighbours, in the 640×360 frame                |
+| `swarm_heading`   | Flock heading, degrees on the video (0 = right, counterclockwise). The swarm node needs `compass_up` to use it on the real robots |
+| `compass_up`      | Read by the virtual lidar and the swarm node: the robot's compass value with motor 1 to the top of the video (**Motor 1 up**), re-sent every second |
 
 #### Robot → dashboard (every 50 ms)
 
@@ -411,6 +463,18 @@ All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every 
 | `calib_progress`       | 0–100 %, during calibration only                  |
 | `calib_result`         | `"xo,yo,xs,ys"` or `"FAIL,<reason>"`              |
 
+#### Lidar scans (10 times per second)
+
+`scan` is published by the simulator, by the virtual lidar, or later by a robot with a real lidar. JSON, with the fields of a ROS 2 `LaserScan`:
+
+```json
+{"angle_min": 0.0, "angle_increment": 0.0174533, "range_max": 266.7, "ranges": [179.3, 179.5, null, ...]}
+```
+
+360 ranges, in the 640×360 frame, measured from the robot's center. Ray `k` points `k` degrees counterclockwise from the robot's heading. `null` means no echo.
+
+`swarm_debug` is published by the swarm node, 10 times per second, for each robot in state 5: what the robot believes, for the lidar map and the trial log. JSON: `{"neighbours": [[distance, bearing_deg], ...], "cmd": [direction_deg, thrust]}`, in the robot frame, same units as `scan`.
+
 The handshake uses `Swarm/Hello` (robot → dashboard, payload = MAC) and `Init/<MAC>` (dashboard → robot, payload = `NemoX,cal1,cal2,cal3,cal4`).
 
 ---
@@ -421,13 +485,109 @@ The handshake uses `Swarm/Hello` (robot → dashboard, payload = MAC) and `Init/
 
 - It uses the same control code as the firmware. `RobotPhysique.update_PID()` copies the robot's loops and motor mixing. `update_physics()` adds mass, inertia, and linear and angular water drag. It also handles collisions between robots and with the walls.
 - It replaces the camera: it publishes `x_pos` / `y_pos` in the 640×360 frame. Run the dashboard with `--sim` so the two do not conflict.
-- Controls: drag a robot with the mouse to move it (it keeps some speed when you let go). Click the `R1`, `R2`… buttons to turn a robot on or off. Press R to reset all positions.
+- It simulates a 2D lidar on each robot (360 rays, 10 Hz, 1 px of noise, 1 % of missing echoes) and publishes the scans on `scan`. In state 5 it applies `swarm_cmd` exactly like the firmware, with the same timeout.
+- With `--no-lidar` it has no lidar, like the real robots today: the virtual lidar builds the scans from its positions (`python main.py --sim --virtual-lidar` starts both).
+- Controls: drag a robot with the mouse to move it (it keeps some speed when you let go). Click the `R1`, `R2`… buttons to turn a robot on or off. Press R to reset all positions. Press L to show what each robot's lidar sees and where it thinks its neighbours are.
 
 The simulator copies the firmware by hand. If you change the control code in the `.ino` file, make the same change in `simulation.py`, otherwise the simulator stops being reliable.
 
 ---
 
-## 10. Training a new vision model
+## 10. Lidar swarm
+
+In every mode above, the robots are blind: the camera gives each one its absolute position. The lidar swarm is a step toward robots that see for themselves. Each robot gets a 2D lidar (a spinning distance sensor, for example an LDROBOT LD06), and coordinates with its neighbours using only its scan and its compass, **never its absolute position**. Most swarm tasks do not need one: avoiding collisions, staying together, spreading out or travelling as a group are all relative to the neighbours and the walls.
+
+The robots have no lidar yet. Until they do, the **virtual lidar** builds each robot's scan from the camera positions, so the swarm can already be tested in the pool. The full description, with the equations and the measurements, is section 5 of `Documentation/test.tex`.
+
+### 10.1 How it works
+
+```text
+robot (or simulator) ── scan + measured_orientation ──► swarm_node.py
+robot (or simulator) ◄── swarm_cmd = "direction_deg,thrust" ── swarm_node.py
+dashboard ── swarm_behaviour, swarm_spacing, swarm_heading, state = 5 ──► robots + swarm node
+dashboard ── compass_up (Motor 1 up, real robots) ──► swarm node + virtual lidar
+```
+
+- In state 5 (SWARM) the firmware only applies `swarm_cmd`: a direction in its own frame and a thrust, with the usual motor mixing and heading hold. It does not know which behaviour is running.
+- The behaviours run in `swarm_node.py` on the computer, with the logic of `core/swarm.py`. The node only receives what a robot can measure (its scan and its compass), so the logic could later move onto the robots. With the real robots it turns the compass into the heading on the video with the session's **Motor 1 up** reference, so that every robot shares the same fixed frame (flock heading 0° = right of the pool), and it subtracts `thrust_offset_deg` from each command.
+- For each scan, the node:
+  1. groups the echoes into objects and recognises the other robots: about the size of a robot, round (not a flat wall), and on a circle of the robot radius (not a wall corner). In tests, 98.5 % of the detections are robots, 99.8 % of the visible robots are found, with 0.4 px of error on their center;
+  2. follows each neighbour from one scan to the next, in a frame turned by the compass, which gives its speed relative to the robot;
+  3. measures how fast each wall gets closer, in 24 directions: a wall does not move, so this is the robot's own speed toward it.
+
+### 10.2 Behaviours
+
+| Behaviour     | What the robots do                                                                                       |
+| :------------ | :------------------------------------------------------------------------------------------------------- |
+| **Avoid**     | Stay still, only move away from anything closer than 30 simulator px to the hull.                       |
+| **Aggregate** | Gather and keep the spacing with their direct neighbours (spring + damper).                              |
+| **Disperse**  | Push each other away up to the spacing, to cover the area.                                               |
+| **Flock**     | Aggregate, match the speed of the neighbours, travel together toward the heading, and stop before a wall. When a wall blocks the heading, each robot looks in its scan for the closest direction that leads past the wall (a door) and goes that way; a flat wall offers none, so the flock still stops. Neighbours may slow a robot down but not pull it backwards against the heading, so a group stuck behind a wall does not hold back the robot already in the door. |
+
+In every behaviour, a robot brakes when a wall gets closer, and pushes away from a neighbour or an obstacle that is too close. In the simulator, the four behaviours run with 0 collisions. Spacing and heading are set in the **Lidar swarm** box; the speed is the **Level** slider.
+
+### 10.3 Try it
+
+- Simulator with its own lidar: `python main.py --sim`.
+- Rehearsal of the pool, scans built from positions: `python main.py --sim --virtual-lidar`. `main.py` starts the virtual lidar with `--sim`: the simulated compass already gives the heading on the video (no **Motor 1 up** needed), and the simulator's wall is added if `config.json` does not have it.
+
+In the dashboard: tick **Apply settings to all robots**, raise **Level**, pick a behaviour in the **Lidar swarm** box and click **Go**. To steer a flock, change the heading and click **Go** again.
+
+### 10.4 In the pool, without lidar
+
+1. Flash the new firmware on every robot (an older firmware keeps its last motor command in state 5).
+2. Set `"swarm": {"real_robots": true}` in `config.json`, so the **Lidar swarm** box is enabled.
+3. Set `robot_radius` (see [10.5](#105-settings)), and `pool` if the pool does not fill the image.
+4. **Once, with one robot:** check the two assumptions of the heading below.
+   - In ORIENTATION mode, raise the setpoint by 90°: the robot must turn counterclockwise on the video. Otherwise set `heading_sign` to `-1`.
+   - In DIRECTION mode with direction 0° and motor 1 to the top of the video, the robot must move toward the right of the video: the robot frame (direction 0, lidar ray 0) is 90° clockwise from motor 1. If not, change `FRONT_WITH_MOTOR1_UP` in `core/lidar.py`.
+5. Run `python main.py`.
+6. **At the start of every session:** place each robot with its **motor 1 to the top of the video**, select it and click **Motor 1 up** (or place them all, tick **Apply settings to all robots** and click once). For each robot, the current compass value becomes its **Cap** (it keeps that orientation) and its reference for the virtual lidar. It is not saved: the compass reading with motor 1 up changes between sessions, because the parts inside the robots move.
+7. Check: every 5 s, `logs/virtual_lidar.log` gives each robot's heading on the video. It must read about 0° when motor 1 is up (direction 0 then goes to the right) and 90° when motor 1 points to the right. A robot without a reference shows `no motor-1-up reference`: it gets no scan and does not move in swarm mode, and **Go** warns about it.
+8. Start with **Avoid**, one robot and Level 20–30, then two robots, then **Aggregate**, **Disperse** and **Flock**.
+
+The virtual lidar needs each robot's heading on the video, because a lidar turns with its robot, while the compass gives a magnetic heading. With the reference, `heading on the video = heading_sign × (compass − reference)` (0° = right: with motor 1 up, direction 0 pushes to the right). A wrong heading turns the whole scan, and a robot can then move toward the walls instead of away from them.
+
+Watch the robot IDs on the video: if YOLO swaps two robots, the virtual lidar puts the wrong robot at the wrong place.
+
+### 10.5 Settings
+
+In `config.json`, all optional:
+
+| Key                               | Meaning                                                                                                                                       |
+| :-------------------------------- | :-------------------------------------------------------------------------------------------------------------------------------------------- |
+| `swarm.real_robots`               | `true` enables the **Lidar swarm** box with the real robots. Only once they run the firmware with state 5.                                    |
+| `swarm.robot_radius`              | Radius of the real robots, thrusters included, in brain units: radius on the video in frame units × 1.5. `40` for the Nemos (YOLO boxes about 55 frame units wide). Ignored in simulation, where the robots keep their own size (25). With it, the dashboard's default spacing for the real robots is 80. |
+| `swarm.brain_per_scan_unit`       | Conversion from frame units (scans, spacing) to the units the gains are tuned in. Leave 1.5.                                                  |
+| `swarm.thrust_offset_deg`         | Real robots only: small per-robot correction (degrees, counterclockwise) between the direction the swarm asks for and the one the robot really travels, left after the 90° convention of `core/lidar.py` (thruster asymmetry, imprecise **Motor 1 up**). One number, or `{"Nemo3": -10, "default": -20}`. Measure it with `python3 estimate_thrust_offset.py Videos/swarm_*.jsonl` after a trial. Ignored in simulation. |
+| `virtual_lidar.enabled`           | `false` once the robots have a real lidar: `main.py` stops starting the virtual lidar.                                                        |
+| `virtual_lidar.heading_sign`      | `1` if the compass value increases when the robot turns counterclockwise on the video, `-1` otherwise. The per-robot reference is set with **Motor 1 up** at each session, not here. |
+| `virtual_lidar.pool`              | Pool edges in the image, `[left, top, right, bottom]`, frame units. Default: the whole image.                                                 |
+| `virtual_lidar.walls`             | Obstacles in the pool, list of `[left, top, right, bottom]`. Keep `[]` unless there is a real one.                                            |
+| `virtual_lidar.rate_hz` `rays` `max_range` | 10 scans per second at most, 360 rays, 266.67 frame units (the simulated lidar's range). Leave them. A scan is only sent from a new camera position, within 20 ms of its arrival, and at most `rate_hz` times per second per robot, so the swarm node measures speeds over the real interval. |
+
+The gains of the behaviours (safety distance, spring, braking...) are constants at the top of the behaviour part of `core/swarm.py`. They are tuned for the simulator; expect to adjust them in the pool, then restart the dashboard.
+
+### 10.6 Recording a trial
+
+**Record video** (under the video) starts and stops the recording of a trial. It writes two files in `system/Videos/`:
+
+- `swarm_<date>_<time>.mp4`: a 1920×540 video, 20 frames per second, that plays at real speed. On the left, the raw camera image (without YOLO boxes); on the right, the **lidar map**, with the same framing: a robot at the top left of the video is at the top left of the map. The map shows the pool edges and walls of the virtual lidar, each robot with its heading (red line), what its lidar sees (colored area and echoes), the neighbours it believes it sees (rings), the command of the swarm node (arrow: direction and thrust), and at the top the time, the behaviour, the spacing, the flock heading and the recording time.
+- `swarm_<date>_<time>.jsonl`: one line per 0.1 s with the swarm settings and, for each robot, its position, compass, heading on the video, mode, command and neighbours. Use it to measure the trial afterwards (distances, collisions, alignment).
+
+**Record pictures** is a different thing: separate raw PNG frames at full resolution, to train YOLO.
+
+The **Lidar map** box opens the same map in a separate window, to follow the trial live. The map needs the **Motor 1 up** references to orient the scans. In simulation there is no camera image, so the left half is empty and the map shows the simulator. Closing the dashboard closes the video file properly.
+
+### 10.7 Safety
+
+- The robot drops a swarm command after 1.5 s (`swarm_cmd_timeout_ms`): if the swarm node or the Wi-Fi stops, the robot stops.
+- The swarm node sends nothing to a robot whose scan is older than 0.8 s or whose heading is older than 0.5 s, and the virtual lidar sends no scan for a robot the camera has not seen for 0.5 s: a robot that YOLO loses stops within about 2 s.
+- **STOP ALL** and **Space** work as in every mode. Closing the dashboard stops the swarm node first, then every robot.
+
+---
+
+## 11. Training a new vision model
 
 The dashboard uses `system/best9.pt`, a YOLO11-nano model trained to recognise the 5 robots (`Nemo_Y`, `Nemo_T`, `Nemo_R`, `Nemo_B`, `Nemo_N`). Retrain it when you change the robots' look, the camera, or the lighting, or when detections become unreliable.
 
@@ -443,13 +603,14 @@ The dataset (`vision_training/data/`, about 2 GB) is not in Git. Ask for a copy,
 
 ---
 
-## 11. Developer guide
+## 12. Developer guide
 
 #### Rules of the codebase
 
 - Callbacks, not direct calls: the UI, vision and network modules do not know about each other. When you add a feature, expose a callback (`self.on_something`) and connect it in `SwarmOrchestrator._wire_events()` in `main.py`.
-- Numbers only on robot topics: the firmware reads every payload as a `float`.
-- Keep the simulator in sync with the firmware (see [9](#9-the-simulator)).
+- Numbers only on the robot topics the firmware reads with `toFloat()`. The exceptions (`swarm_cmd`, the handshake) are parsed before that, in `onMqttMessage()`.
+- Keep the simulator in sync with the firmware (see [9](#9-the-simulator)), state 5 and its timeout included.
+- The swarm logic (`core/swarm.py`, `swarm_node.py`) must only use a scan and a heading, never a position: this is what keeps it valid for robots with a real lidar.
 - Run everything from `system/`: `config.json` and `best9.pt` are opened with relative paths.
 
 #### Common tasks
@@ -461,6 +622,8 @@ The dataset (`vision_training/data/`, about 2 GB) is not in Git. Ask for a copy,
   4. If it changes behaviour, add it to `simulation.py` as well.
 
 - Change robot behaviour: edit `loop()` / `updatePositionLoop()` in the `.ino` file, copy the change into `update_PID()` in `simulation.py`, and test in the simulator before flashing.
+
+- Change or add a swarm behaviour: edit `core/swarm.py` (constants at the top of the behaviour part, forces in `SwarmBrain`), then test it with `python main.py --sim`. The firmware does not change: it only applies `swarm_cmd`.
 
 - Add a robot: give it a new class in the vision model, then add one line in `config.json` (`"NemoN"`). The dashboard, the formation tools and the simulator create one entry per robot found in `config.json`.
 

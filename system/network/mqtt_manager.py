@@ -1,4 +1,5 @@
 import paho.mqtt.client as mqtt
+import json
 import logging
 from typing import Callable, Dict, Any, Optional
 
@@ -17,6 +18,7 @@ class MQTTManager:
         self.on_telemetry_received: Optional[Callable[[int, str, float], None]] = None
         self.on_connection_change: Optional[Callable[[bool], None]] = None
         self.on_calibration_result: Optional[Callable[[int, str], None]] = None
+        self.on_json_received: Optional[Callable[[int, str, dict], None]] = None  # scan / swarm_debug
 
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
@@ -81,7 +83,17 @@ class MQTTManager:
                 self.on_calibration_result(int(topic.split("/")[0][4:]), payload)
             return
 
-        # 3. Reading telemetry
+        # 3. JSON messages of the lidar swarm (scans, swarm node's view), for the lidar map
+        if topic.startswith("Nemo") and topic.rsplit("/", 1)[-1] in ("scan", "swarm_debug"):
+            if self.on_json_received:
+                try:
+                    robot_id = int(topic.split("/")[0][4:])
+                    self.on_json_received(robot_id, topic.rsplit("/", 1)[-1], json.loads(payload))
+                except (ValueError, TypeError) as e:
+                    logger.debug(f"Invalid JSON on {topic}: {e}")
+            return
+
+        # 4. Reading telemetry
         try:
             parts = topic.split("/")
             if len(parts) == 2 and parts[0].startswith("Nemo"):

@@ -1,7 +1,14 @@
+import os
+import threading
+import time
 import cv2
 import numpy as np
 import logging
 from typing import Callable, Optional
+
+# Ultralytics checks internet access at import (DNS lookup), which can hang for a long time
+# without a connection. The model is local, so skip it (set YOLO_OFFLINE=0 to re-enable).
+os.environ.setdefault("YOLO_OFFLINE", "1")
 from ultralytics import YOLO
 
 logger = logging.getLogger(__name__)
@@ -24,7 +31,10 @@ class VisionTracker:
         min_hits: int = 3,
         vote_decay: float = 0.9,
         lost_patience: int = 15,
-        max_jump: float = 75.0
+        max_jump: float = 75.0,
+        device: str = "auto",
+        camera_fps: int = 30,
+        source: Optional[str] = None
     ):
         self.model_path = model_path
         self.camera_index = camera_index
@@ -51,6 +61,20 @@ class VisionTracker:
 
         self.model: Optional[YOLO] = None
         self.cap: Optional[cv2.VideoCapture] = None
+
+        # "auto": the GPU of the Mac (MPS, about 11 ms per frame on an M3) if available, else the CPU (22 ms)
+        self.device = device
+        self.camera_fps = camera_fps
+        # A video file instead of the camera (tests): read at its own frame rate
+        self.source = source
+        self._source_period = 0.0
+
+        # The capture and YOLO run in their own thread, not in the Tkinter loop: before, they waited
+        # for the interface (and 30 ms more after each frame), which gave one position every ~280 ms.
+        self._thread: Optional[threading.Thread] = None
+        self._running = False
+        # Timing of the last frames, logged every STATS_PERIOD_S (where the time goes)
+        self._stats = {"frames": 0, "read": 0.0, "yolo": 0.0, "rest": 0.0, "since": time.monotonic()}
         
         # Callbacks pour injecter les données dans l'orchestrateur externe
         self.on_robot_detected: Optional[Callable[[int, float, float], None]] = None
@@ -63,6 +87,23 @@ class VisionTracker:
             logger.info(f"Chargement du modèle YOLO : {self.model_path}")
             self.model = YOLO(self.model_path)
             self._reset_tracking()
+            if self.device == "auto":
+                try:
+                    import torch
+                    self.device = "mps" if torch.backends.mps.is_available() else "cpu"
+                except Exception:
+                    self.device = "cpu"
+            logger.info(f"YOLO sur {self.device}")
+
+            if self.source:
+                self.cap = cv2.VideoCapture(self.source)
+                if not self.cap.isOpened():
+                    logger.error(f"Impossible d'ouvrir la vidéo {self.source}")
+                    return False
+                self._source_period = 1.0 / (self.cap.get(cv2.CAP_PROP_FPS) or 30.0)
+                logger.info(f"Vidéo {self.source} à la place de la caméra")
+                self._start_thread()
+                return True
 
             logger.info(f"Ouverture de la caméra index {self.camera_index}")
             # Note: cv2.CAP_AVFOUNDATION est spécifique à macOS. 
@@ -72,37 +113,98 @@ class VisionTracker:
             self.cap.set(cv2.CAP_PROP_FOURCC, cv2.VideoWriter_fourcc(*'MJPG'))
             self.cap.set(cv2.CAP_PROP_FRAME_WIDTH, self.capture_width)
             self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, self.capture_height)
-            
+            self.cap.set(cv2.CAP_PROP_FPS, self.camera_fps)
+
             if not self.cap.isOpened():
                 logger.error("Impossible d'ouvrir le flux vidéo.")
                 return False
-                
+            logger.info(f"Caméra : {int(self.cap.get(cv2.CAP_PROP_FRAME_WIDTH))}x"
+                        f"{int(self.cap.get(cv2.CAP_PROP_FRAME_HEIGHT))}, {self.cap.get(cv2.CAP_PROP_FPS):.0f} images/s annoncées")
+            self._start_thread()
             return True
         except Exception as e:
             logger.error(f"Erreur lors de l'initialisation de la vision : {e}")
             return False
 
+    def _start_thread(self) -> None:
+        self._running = True
+        self._thread = threading.Thread(target=self._run, name="vision", daemon=True)
+        self._thread.start()
+
+    def _run(self) -> None:
+        """Thread de la vision : une frame après l'autre, sans attendre l'interface."""
+        while self._running:
+            try:
+                if not self.process_next_frame():
+                    time.sleep(0.01)   # pas de frame (caméra débranchée, fin de la vidéo)
+            except Exception as e:
+                logger.error(f"Vision : {e}")
+                time.sleep(0.1)
+
+    STATS_PERIOD_S = 5.0
+
+    def _log_stats(self, t_read: float, t_yolo: float, t_rest: float) -> None:
+        st = self._stats
+        st["frames"] += 1
+        st["read"] += t_read; st["yolo"] += t_yolo; st["rest"] += t_rest
+        elapsed = time.monotonic() - st["since"]
+        if elapsed >= self.STATS_PERIOD_S:
+            n = st["frames"]
+            logger.info(f"Vision : {n / elapsed:.1f} positions/s ; par frame : attente caméra "
+                        f"{1000 * st['read'] / n:.0f} ms, YOLO ({self.device}) {1000 * st['yolo'] / n:.0f} ms, "
+                        f"reste {1000 * st['rest'] / n:.0f} ms")
+            self._stats = {"frames": 0, "read": 0.0, "yolo": 0.0, "rest": 0.0, "since": time.monotonic()}
+
     def stop(self) -> None:
-        """Libère les ressources matérielles."""
+        """Arrête le thread de la vision et libère les ressources matérielles."""
+        self._running = False
+        if self._thread and self._thread is not threading.current_thread():
+            self._thread.join(timeout=2.0)
         if self.cap and self.cap.isOpened():
             self.cap.release()
             logger.info("Flux vidéo libéré.")
 
-    def process_next_frame(self) -> None:
+    def process_next_frame(self) -> bool:
         """
         Lit une frame, exécute l'inférence, calcule les positions
-        et déclenche les callbacks correspondants.
+        et déclenche les callbacks correspondants (appelée par le thread de la vision).
+        Renvoie False s'il n'y avait pas de frame.
         """
         if not self.cap or not self.cap.isOpened() or not self.model:
-            return
+            return False
 
+        t0 = time.perf_counter()
         ret, frame = self.cap.read()
         if not ret or frame is None:
             logger.debug("Frame ignorée ou illisible.")
-            return
+            return False
+        if self._source_period:
+            # Vidéo de test, lue à sa vitesse réelle comme une caméra : une frame est disponible toutes
+            # les source_period ; si le traitement est en retard, on saute les frames passées
+            now = time.perf_counter()
+            due = getattr(self, "_next_due", now)
+            if now < due:
+                time.sleep(due - now)
+            else:
+                skip = int((now - due) / self._source_period)
+                for _ in range(skip):
+                    self.cap.grab()
+                due += skip * self._source_period
+            self._next_due = due + self._source_period
+        t1 = time.perf_counter()
 
         # Inférence YOLO + suivi ByteTrack (persist=True : les tracks sont conservées entre les frames)
-        results = self.model.track(frame, persist=True, tracker=self.tracker_config, verbose=False)
+        try:
+            results = self.model.track(frame, persist=True, tracker=self.tracker_config, verbose=False,
+                                       device=self.device)
+        except Exception as e:
+            if self.device == "cpu":
+                raise
+            logger.warning(f"YOLO sur {self.device} impossible ({e}) : passage sur le processeur")
+            self.device = "cpu"
+            results = self.model.track(frame, persist=True, tracker=self.tracker_config, verbose=False,
+                                       device=self.device)
+        t2 = time.perf_counter()
 
         # Dimensions réelles de la frame lue (sécurité au cas où la caméra ignore nos requêtes de taille)
         h, w = frame.shape[:2]
@@ -144,6 +246,8 @@ class VisionTracker:
             
             # frame : image brute, sans annotations ni redimensionnement
             self.on_frame_ready(rgb_frame, frame)
+        self._log_stats(t1 - t0, t2 - t1, time.perf_counter() - t2)
+        return True
 
     def _reset_tracking(self) -> None:
         """Oublie toutes les tracks (au démarrage ou au changement de modèle)."""
