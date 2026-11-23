@@ -7,10 +7,10 @@
   "robots": {
     "24:62:AB:CD:EF:01": {"id": "Nemo1", "calib": [-600, 400, 4500, 4500]},
     "38:18:2B:2F:56:AA": {"id": "Nemo2", "calib": [-610, 410, 4510, 4510]},
-    "EC:E3:34:79:A4:80": {"id": "Nemo3", "calib": [512, -916, 3077, 3058]},
-    "88:13:BF:0C:43:7C": {"id": "Nemo4", "calib": [-382, -378, 3466, 3362]},
-    "38:18:2B:30:AA:70": {"id": "Nemo5", "calib": [-121, -647, 3228, 3144]}
+    "EC:E3:34:79:A4:80": {"id": "Nemo3", "calib": [492, -982, 3489, 3274]},
+    "88:13:BF:0C:43:7C": {"id": "Nemo4", "calib": [-362, -456, 3376, 3252]},
+    "38:18:2B:30:AA:70": {"id": "Nemo5", "calib": [-147, -668, 3387, 3256]}
   },
-  "swarm": {"real_robots": true, "robot_radius": 40, "brain_per_scan_unit": 1.5, "thrust_offset_deg": {"Nemo3": -10, "Nemo4": -27, "Nemo5": -23}},
+  "swarm": {"real_robots": true, "robot_radius": 30, "brain_per_scan_unit": 1.5, "thrust_offset_deg": {"Nemo3": -10, "Nemo4": -27, "Nemo5": -23}},
   "virtual_lidar": {"enabled": true, "heading_sign": 1, "pool": [0, 0, 640, 340], "walls": [[313.33, 0, 326.67, 130], [313.33, 230, 326.67, 360]], "rate_hz": 10, "rays": 360, "max_range": 266.67}
 }
