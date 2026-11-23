@@ -253,9 +253,12 @@ class SwarmOrchestrator:
         self.map_window_open = opened
 
     def _video_frame(self):
-        """Raw camera on the left, lidar map on the right (both 960x540, same framing)."""
-        left = place_in_panel(self.latest_raw_frame, PANEL_W, PANEL_H,
+        """Camera with the virtual walls on the left, lidar map on the right (both 960x540, same framing)."""
+        raw = self.latest_raw_frame
+        left = place_in_panel(raw, PANEL_W, PANEL_H,
                               "No camera (simulation)" if self.simulation else "No camera image")
+        if raw is not None:
+            left = self.swarm_map.draw_walls_on_camera(left)
         right = self.swarm_map.render(PANEL_W, PANEL_H, self.recorder.started)
         return np.hstack((left, right))
 
