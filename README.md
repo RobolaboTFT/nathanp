@@ -4,7 +4,7 @@
 
 NEMO is a project to design and control a swarm of small omnidirectional robots that float on the water surface. The long-term goal is to use the swarm for tasks a single robot cannot do well, such as exploration and mapping. The swarm currently has 5 identical robots, each with its own color.
 
-This repository holds the software that runs the swarm: a camera above the pool tracks every robot, a dashboard on a computer sends each one its position and target over Wi-Fi, and the robots run their own control loops to get there. It also includes a simulator to work without the hardware, the tools to train the vision model, and a first version of a swarm that coordinates with lidar-like distance sensing instead of camera positions (see [10](#10-lidar-swarm)).
+This repository holds the software that runs the swarm: a camera above the pool tracks every robot, a dashboard on a computer sends each one its position and target over Wi-Fi, and the robots run their own control loops to get there. It also includes a simulator to work without the hardware, the tools to train the vision model, a first version of a swarm that coordinates with lidar-like distance sensing instead of camera positions (see [10](#10-lidar-swarm)), and formations that keep their shape while they travel across the pool (see [13](#13-moving-formations)).
 
 ---
 
@@ -22,6 +22,7 @@ This repository holds the software that runs the swarm: a camera above the pool 
 10. [Lidar swarm](#10-lidar-swarm)
 11. [Training a new vision model](#11-training-a-new-vision-model)
 12. [Developer guide](#12-developer-guide)
+13. [Moving formations](#13-moving-formations)
 
 ---
 
@@ -234,6 +235,10 @@ Emergency stop: the red **STOP ALL** button, or the **Space** bar. Closing the d
 - Manual Shape: drag each numbered robot to where it should go, then click **Send Shape**. Each robot goes to its own marker.
 - Optimized Shape: click one target per robot, without saying which robot goes where, then click **Send Optimized Shape**. The dashboard picks the assignment with the Hungarian algorithm, using squared distances so that robots keep their order and do not cross paths. Right-click moves a target.
 
+#### Moving Formation tab
+
+The robots take a shape (triangle, line, column, V, circle, grid) and carry it from a start point A to an end point B, keeping the distances between them. Click sets B, right-click sets A (without A, the formation starts from the centroid of the robots). See [13](#13-moving-formations).
+
 #### Compass calibration
 
 Calibrate the compass once per robot, on the water, whenever headings look wrong. The robot spins slowly on the spot for 20 s and records the compass minimum and maximum values. It then sends the result back, and the dashboard saves it in `config.json`. If the robot did not really turn, the calibration fails with a message.
@@ -418,7 +423,7 @@ Tune in the simulator first. Its gains are not exactly the gains of the real rob
 
 ## 8. MQTT reference
 
-All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every payload is a number sent as text, except the handshake, `calib_result`, `swarm_cmd` (two numbers) and `scan` (JSON).
+All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every payload is a number sent as text, except the handshake, `calib_result`, `swarm_cmd` and `desired_pos` (two numbers) and `scan` (JSON).
 
 #### Dashboard → robot
 
@@ -434,6 +439,8 @@ All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every 
 | `desired_orientation`             | Heading to hold while moving, degrees                                                    |
 | `desired_x_pos` `desired_y_pos`   | Target, in the 640×360 frame                                                             |
 | `x_pos` `y_pos`                   | Current position from the camera. Always send `x` then `y`: a pair counts as one sample. |
+| `desired_pos`                     | Moving target `"x,y"` (moving formations): both coordinates at once, and the PIDs are reset only if it jumps by more than `target_jump` |
+| `target_jump`                     | Camera px, default 30, 0–640: a larger move of `desired_pos` is treated as a new goal (PIDs reset) |
 | `max_cmd` `slew_rate` `deadband` `reverse_pause_ms` | ESC protection (see [6.3](#63-safety-layers-in-the-firmware)). Ranges: 0–90, 10–2000 units/s, 0–20, 0–2000 ms |
 | `max_speed` `jump_margin` `relock_count` | Outlier rejection on camera positions. Ranges: 10–5000 units/s, 0–640 units, 1–100 |
 | `pos_timeout_ms` `min_move`       | Camera loss timeout (100–10000 ms) and minimum move to update the direction of travel (0–50 units) |
@@ -574,7 +581,7 @@ The gains of the behaviours (safety distance, spring, braking...) are constants 
 **Record video** (under the video) starts and stops the recording of a trial. It writes two files in `system/Videos/`:
 
 - `swarm_<date>_<time>.mp4`: a 1920×540 video, 20 frames per second, that plays at real speed. On the left, the camera image (without YOLO boxes) with the walls of the virtual lidar drawn over it in translucent orange (they do not exist in the real pool); on the right, the **lidar map**, with the same framing: a robot at the top left of the video is at the top left of the map. The map shows the pool edges and walls of the virtual lidar, each robot with its heading (red line), what its lidar sees (colored area and echoes), the neighbours it believes it sees (rings), the command of the swarm node (arrow: direction and thrust), and at the top the time, the behaviour, the spacing, the flock heading and the recording time.
-- `swarm_<date>_<time>.jsonl`: one line per 0.1 s with the swarm settings and, for each robot, its position, compass, heading on the video, mode, command and neighbours. Use it to measure the trial afterwards (distances, collisions, alignment).
+- `swarm_<date>_<time>.jsonl`: one line per 0.1 s with the swarm settings and, for each robot, its position, compass, heading on the video, mode, command and neighbours. During a moving formation, a `formation` entry is added (phase, center, speed, shape error per robot, assignment; see [13.6](#136-measuring-a-trial)). Use it to measure the trial afterwards (distances, collisions, alignment).
 
 **Record pictures** is a different thing: separate raw PNG frames at full resolution, to train YOLO.
 
@@ -609,7 +616,8 @@ The dataset (`vision_training/data/`, about 2 GB) is not in Git. Ask for a copy,
 #### Rules of the codebase
 
 - Callbacks, not direct calls: the UI, vision and network modules do not know about each other. When you add a feature, expose a callback (`self.on_something`) and connect it in `SwarmOrchestrator._wire_events()` in `main.py`.
-- Numbers only on the robot topics the firmware reads with `toFloat()`. The exceptions (`swarm_cmd`, the handshake) are parsed before that, in `onMqttMessage()`.
+- Numbers only on the robot topics the firmware reads with `toFloat()`. The exceptions (`swarm_cmd`, `desired_pos`, the handshake) are parsed before that, in `onMqttMessage()`.
+- Pure logic stays free of transport: `core/formation.py` and `core/swarm.py` import neither MQTT nor Tkinter, so they can move behind ROS 2 later without changes.
 - Keep the simulator in sync with the firmware (see [9](#9-the-simulator)), state 5 and its timeout included.
 - The swarm logic (`core/swarm.py`, `swarm_node.py`) must only use a scan and a heading, never a position: this is what keeps it valid for robots with a real lidar.
 - Run everything from `system/`: `config.json` and `best9.pt` are opened with relative paths.
@@ -629,3 +637,117 @@ The dataset (`vision_training/data/`, about 2 GB) is not in Git. Ask for a copy,
 - Add a robot: give it a new class in the vision model, then add one line in `config.json` (`"NemoN"`). The dashboard, the formation tools and the simulator create one entry per robot found in `config.json`.
 
 - Update a robot without a cable: the firmware supports Arduino OTA, so a robot appears in the Arduino IDE port list under its name (`Nemo3`…). This has not been used much yet.
+
+---
+
+## 13. Moving formations
+
+The robots take a shape and travel with it: _"make a triangle of 5 and go to the other end of the pool while keeping the shape and the distances between robots"_. This first version is **centralized**: the dashboard knows every position from the camera and gives each robot a moving target. The robots only use their usual POSITION control (state 2).
+
+### 13.1 Principle: a virtual structure
+
+<img src="images/formation_principle.png" width="800">
+
+1. The shape is a **template**: the place $o_i$ of each robot around a center, written in the frame of the formation (forward, left).
+2. At the start, each robot is given one place with the Hungarian algorithm (squared distances, so the paths do not cross). This assignment is **frozen** for the whole run: robots never swap places on the way.
+3. A **virtual center** $c(t)$ travels on the straight line from A to B. The target of robot $i$ is $c(t) + o_i$, sent 5 times per second.
+4. The speed of the center depends on how well the robots keep up (13.3). If one robot falls behind, the whole formation waits for it, so the shape and the distances hold.
+
+A run goes through three phases:
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    [*] --> ASSEMBLE: Go
+    ASSEMBLE --> MOVE: every robot within assemble_tol of its place for assemble_hold_s
+    MOVE --> DONE: center at B
+    DONE --> [*]: Stop (the places are held until then)
+    ASSEMBLE --> Stopped: Stop / robot lost > 3 s / mode changed
+    MOVE --> Stopped: Stop / robot lost > 3 s / mode changed
+```
+
+### 13.2 The shapes
+
+<img src="images/formation_templates.png" width="900">
+
+`spacing` is the distance between neighbouring robots along the shape. For the triangle with 5 robots, the 3 corners hold 3 robots and the 2 others sit in the middle of the back side and of one other side, so a side is 2 × spacing. When the sides do not hold the same number of robots (4, 5, 7 robots), the steps on the emptier sides are longer than `spacing`. The line is across the travel direction, the column along it. The orientation of the shape is the travel direction by default, or a fixed angle (degrees on the video, 0 = right, counterclockwise).
+
+### 13.3 Speed of the center
+
+<img src="images/formation_speed_law.png" width="900">
+
+The **shape error** $e$ is the largest distance between a robot and its place. The center goes at full speed `v_max` while $e \le$ `error_ok`, slows down linearly, and stops when $e \ge$ `error_stop`. It speeds up by at most `accel` px/s², and brakes with $\sqrt{2 \cdot accel \cdot d_{left}}$ to stop exactly on B. It is never limited when slowing down: a robot that falls behind stops the center at once. On the right, robot 4 stalls for 8 s: the center slows down, waits, and starts again when it is back. A robot that the camera does not see freezes the center; after 3 s the formation stops (STOP to every robot).
+
+| Parameter (`FormationParams`, `core/formation.py`) | Default | Role |
+| :-- | :-- | :-- |
+| `v_max` | 6 px/s (also in the tab) | Top speed of the center |
+| `accel` | 3 px/s² | Speeding up and braking of the center |
+| `error_ok` / `error_stop` | 15 / 40 px | Shape error for full speed / stop |
+| `assemble_tol` / `assemble_hold_s` | 15 px / 3 s | End of the assembly |
+| `lead_s` | 0 s | Targets published this far ahead along the travel, to compensate the lag of the position control |
+
+### 13.4 Checking the path before Go
+
+<img src="images/formation_door_check.png" width="900">
+
+Before **Go** is enabled, the dashboard checks that every place stays inside the pool at A and at B, and that the straight segment of every place does not cross a wall inflated by the robot radius + 10 px. With the central door (100 px), a triangle of 5 does not fit, a column does. Passing obstacles by changing shape on the way ("fluid" formations) is the next step.
+
+### 13.5 Using the tab
+
+<img src="images/formation_dashboard.png" width="900">
+
+1. Choose the shape, the spacing (60 px in simulation, 80 with the real robots) and the speed.
+2. Click the end point B, and right-click the start point A if needed. The gray outlines show the shape at A and at B; the text under the buttons says if the path is OK or lists the problems.
+3. **Record video**, then **Go**: the robots go to POSITION, assemble, then travel. During the run, the outlines show where the places are now, and each robot is linked to its place; phase, progress, speed and shape error are shown on the right.
+4. **Stop** sends STOP to the robots of the formation. **STOP ALL** works as usual. Changing the mode of a robot from another tab stops the formation (the other robots are stopped).
+
+In simulation: `python3 main.py --sim --no-wall --no-swarm` (with `--no-wall`, the central door is removed).
+
+### 13.6 Measuring a trial
+
+```bash
+cd system
+../venv/bin/python analyse_formation.py Videos/swarm_<date>.jsonl --plot Videos/swarm_<date>_formation.png
+```
+
+For each run found in the log: assembly and travel durations, shape error during the travel (mean, 95th percentile, max), robots lost, how it ended, and the distance between every pair of robots at the end against the template. The PNG shows the shape error and the speed of the center over time, and the trajectories.
+
+Result in simulation (dashboard + simulator, triangle of 5, spacing 60, 15 px/s, 150 px): assembly about 20 s, travel 14 s, shape error at most 13.5 px during the travel (always below `error_ok`, so the center never slowed down), final distances 59–63 px for 60 wanted, 104–107 for 104, 119–123 for 120.
+
+<img src="images/formation_sim_results.png" width="900">
+
+The pool test plan, with what to tune for each symptom, is in [system/ESSAI_BASSIN_FORMATION.md](system/ESSAI_BASSIN_FORMATION.md) (in French).
+
+### 13.7 Firmware: a target that moves
+
+Before, a new target (`desired_x_pos`, `desired_y_pos`) always reset the PIDs and paused the outer loop until the next camera position. With a target that moves 5 times per second, the integrals would be cleared and the outer loop paused 5 times per second. The topic `desired_pos` (`"x,y"`) now sends both coordinates at once, and resets the PIDs only when the target jumps by more than `target_jump` (30 px): a small step of the formation is the same goal moving on, a big jump is a new goal. The target is read and written under the same lock as the camera position. `desired_x_pos` / `desired_y_pos` work as before, and the simulator does the same.
+
+```mermaid
+sequenceDiagram
+    participant D as Dashboard (FormationRunner, every 200 ms)
+    participant R as Nemo i (firmware)
+    D->>R: state = 2 (POSITION), once at Go
+    loop every 200 ms
+        D->>R: desired_pos = "x,y" (center + place)
+        alt jump > target_jump
+            R->>R: new goal: reset the PIDs
+        else small step
+            R->>R: same goal moving: keep the PIDs
+        end
+    end
+    D->>R: state = 3 (STOP) at Stop, end of run or robot lost > 3 s
+```
+
+### 13.8 Code
+
+| File | Role |
+| :-- | :-- |
+| `core/formation.py` | Pure logic: templates, placing, assignment, path check, `FormationController` (phases and speed of the center). No MQTT, no Tkinter. |
+| `core/formation_runner.py` | One run on the dashboard side: starts it, sends the targets, stops the robots (lost robot, Stop), state for the UI and the log. |
+| `ui/formation_panel.py` | The **Moving Formation** tab. |
+| `main.py` | `start_formation` / `stop_formation`, the 200 ms loop `_formation_loop`, the `formation` entry of the trial log. |
+| `analyse_formation.py` | Summary and plots of the runs of a trial log. |
+| `tests/test_formation*.py`, `tests/test_sim_desired_pos.py`, `tests/test_analyse_formation.py` | 33 tests: `../venv/bin/python -m unittest discover tests` from `system/`. |
+| `Documentation/figures/formation_figures.py` | Draws the figures of this section with the real code. |
+
+Limits: the path is a straight line, the shape is rigid (it does not adapt to obstacles), the assignment is never changed during a run, and everything depends on the camera. The firmware with `desired_pos` must be flashed on every robot before the pool tests.
