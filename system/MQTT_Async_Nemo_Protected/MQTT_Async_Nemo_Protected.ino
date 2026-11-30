@@ -9,6 +9,9 @@
 //  - outlier rejection on camera positions (impossible jumps ignored, re-lock after 5 in a row)
 //    tune with <name>/max_speed (camera px/s, default 150); counter published on <name>/pos_rejected
 // New MQTT topics: <name>/max_cmd (0..90, default 70), <name>/slew_rate (units/s, default 200)
+//  - <name>/desired_pos = "x,y": position target in one message, for a target that moves (formation).
+//    Unlike desired_x_pos / desired_y_pos it does not reset the controllers, unless the target jumps
+//    by more than <name>/target_jump (camera px, default 30): then it is a new goal, reset as before.
 // Every safety parameter is tunable live over MQTT (see onMqttMessage). Values are not saved:
 // the defaults below come back at every reboot.
 
@@ -121,7 +124,12 @@ float d_heading_filt = 0;
 unsigned long POS_TIMEOUT_MS = 1000;       // no new position for this long -> stop translating -> <name>/pos_timeout_ms
 float MIN_MOVE = 2.0;                      // min displacement (camera px) to recompute the heading of travel -> <name>/min_move
                                            // (below this, atan2 of camera noise gives a random direction)
-portMUX_TYPE posMux = portMUX_INITIALIZER_UNLOCKED;
+portMUX_TYPE posMux = portMUX_INITIALIZER_UNLOCKED;   // also guards desired_x_pos / desired_y_pos
+// Moving target (<name>/desired_pos): a target moving a little at each message is the same goal
+// going on, so the integrals and the direction-of-travel estimate are kept. Resetting them at every
+// message (as desired_x_pos / desired_y_pos do) would restart the position loop several times per
+// second: the robot would stop at each new target and its direction correction would never build up.
+float TARGET_JUMP = 30;                    // camera px, a larger move of the target is a new goal -> <name>/target_jump
 float pending_x = 0, pending_y = 0;        // written by the MQTT task
 volatile bool got_x = false;
 volatile bool new_pos = false;             // a complete (x, y) pair is waiting for loop()
@@ -268,8 +276,11 @@ void updatePositionLoop() {
   dt_pos = constrain(dt_pos, 0.02f, 1.0f);           // camera period, bounded
   last_pos_ms = now;
 
-  poserrorx = desired_x_pos - x_pos;
-  poserrory = desired_y_pos - y_pos;
+  portENTER_CRITICAL(&posMux);                       // x and y of the same target
+  float tx = desired_x_pos, ty = desired_y_pos;
+  portEXIT_CRITICAL(&posMux);
+  poserrorx = tx - x_pos;
+  poserrory = ty - y_pos;
   float target_bearing = -atan2(poserrory, poserrorx);
 
   // Direction of travel, measured between positions at least MIN_MOVE apart.
@@ -391,6 +402,23 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
     return;
   }
 
+  // Moving position target: "x,y" (see TARGET_JUMP)
+  if (String(topic) == robotName + "/desired_pos") {
+    int comma = message.indexOf(',');
+    if (comma > 0) {
+      float tx = message.substring(0, comma).toFloat();
+      float ty = message.substring(comma + 1).toFloat();
+      portENTER_CRITICAL(&posMux);
+      float jump = sqrt((tx - desired_x_pos) * (tx - desired_x_pos) + (ty - desired_y_pos) * (ty - desired_y_pos));
+      portEXIT_CRITICAL(&posMux);
+      if (jump > TARGET_JUMP) resetval();            // a new goal, not the same one moving on
+      portENTER_CRITICAL(&posMux);
+      desired_x_pos = tx; desired_y_pos = ty;
+      portEXIT_CRITICAL(&posMux);
+    }
+    return;
+  }
+
   // Process standard telemetry commands
   data = message.toFloat();
 
@@ -421,8 +449,15 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
   else if (String(topic) == robotName + "/desired_direction") { resetval(); desired_direction = data; }
   else if (String(topic) == robotName + "/desired_rotation") { resetval(); desired_rotation = data; }
   else if (String(topic) == robotName + "/desired_orientation") { resetval(); desired_orientation = data; }
-  else if (String(topic) == robotName + "/desired_x_pos") { resetval(); desired_x_pos = data; }
-  else if (String(topic) == robotName + "/desired_y_pos") { resetval(); desired_y_pos = data; }
+  else if (String(topic) == robotName + "/desired_x_pos") {
+    resetval();
+    portENTER_CRITICAL(&posMux); desired_x_pos = data; portEXIT_CRITICAL(&posMux);
+  }
+  else if (String(topic) == robotName + "/desired_y_pos") {
+    resetval();
+    portENTER_CRITICAL(&posMux); desired_y_pos = data; portEXIT_CRITICAL(&posMux);
+  }
+  else if (String(topic) == robotName + "/target_jump") { TARGET_JUMP = constrain(data, 0.0f, 640.0f); }
   else if (String(topic) == robotName + "/level") { level = constrain(data / 100, 0.0f, 1.0f); }
   else if (String(topic) == robotName + "/max_cmd") { MAX_CMD = constrain(data, 0.0f, 90.0f); }
   else if (String(topic) == robotName + "/slew_rate") { SLEW_RATE = constrain(data, 10.0f, 2000.0f); }

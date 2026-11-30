@@ -162,6 +162,9 @@ class RobotPhysique:
         self.perception = None # what perceive() makes of the last scan: only drawn (key L), not used to control
         # Last command of the swarm node (Nemo{i}/swarm_cmd): direction in degrees in the robot frame, thrust 0..1
         self.swarm_cmd = None  # (direction_deg, thrust, CLOCK() at reception)
+        # Moving target (Nemo{i}/desired_pos = "x,y", camera px), as in the firmware: a move of the target
+        # larger than this is a new goal and resets the controllers, a smaller one keeps them running
+        self.target_jump = 30.0
 
     def reset_val(self):
         """Reset memory errors."""
@@ -606,6 +609,15 @@ def on_message(client, userdata, msg):
                 if param == "swarm_cmd":   # "direction_deg,thrust" from swarm_node.py, as on the real robots
                     direction, thrust = (float(v) for v in payload.split(","))
                     target_robot.swarm_cmd = (direction, min(1.0, max(0.0, thrust)), CLOCK())
+                    return
+                if param == "desired_pos":  # "x,y" in camera px, moving target (formation), as in the firmware
+                    x, y = (float(v) for v in payload.split(","))
+                    x, y = x * (WIDTH / FRAME_W), y * (HEIGHT / FRAME_H)
+                    jump_cam = math.hypot((x - target_robot.desired_x_pos) * FRAME_W / WIDTH,
+                                          (y - target_robot.desired_y_pos) * FRAME_H / HEIGHT)
+                    if jump_cam > target_robot.target_jump:
+                        target_robot.reset_val()   # a new goal, not the same one moving on
+                    target_robot.desired_x_pos, target_robot.desired_y_pos = x, y
                     return
                 val = float(payload)
                 

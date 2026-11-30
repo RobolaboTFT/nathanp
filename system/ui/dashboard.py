@@ -9,6 +9,7 @@ import time
 from typing import Dict, Callable, Optional, Tuple
 
 from core.robot import RobotState, ControlState, SAFETY_PARAMS
+from ui.formation_panel import MovingFormationPanel
 
 # Typography: one family, three sizes. Values use the platform monospace font so digits stay aligned.
 FONT_TITLE = ("Helvetica", 20, "bold")
@@ -102,6 +103,12 @@ class DashboardUI:
         self.hungarian_targets: list[Tuple[float, float]] = []
         self.hungarian_marks: list[Dict[str, int]] = []  # canvas items per target: two cross lines and a label
         self.hungarian_assignment: Dict[int, int] = {}   # robot_id -> target index, empty until sent
+
+        # --- Moving formation (ui/formation_panel.py, run by core/formation_runner.py) ---
+        # on_formation_start(shape, spacing, end, start, orientation_deg, v_max) -> problems ([] = started)
+        self.on_formation_start: Optional[Callable[..., list]] = None
+        self.on_formation_stop: Optional[Callable[[], None]] = None
+        self.formation_view: Optional[Callable[[], dict]] = None
         
         self._build_ui()
         self._load_pid_values()
@@ -186,6 +193,11 @@ class DashboardUI:
 
         # Build panels in extra tab
         self._build_extra_panels()
+
+        # --- TAB 3: Moving formation ---
+        self.tab_moving = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_moving, text="Moving Formation")
+        self.moving_formation = MovingFormationPanel(self, self.tab_moving)
 
         self.root.protocol("WM_DELETE_WINDOW", self._handle_close)
 
@@ -1091,6 +1103,12 @@ class DashboardUI:
                 label.config(fg="#2e7d32" if code is None else "#c62828",
                              text=f"● {name}" if code is None else f"● {name} (stopped)")
 
+    def set_formation_area(self, pool, walls, margin: float, params=None):
+        """Pool, walls and margin used to check a moving formation (from main.py), and its default speed."""
+        self.moving_formation.set_area(pool, walls, margin)
+        if params is not None:
+            self.moving_formation.speed_var.set(f"{params.v_max:g}")
+
     def show_status(self, message: str, level: str = "info"):
         """Shows a message in the status bar. level: info, success, warning or error."""
         colors = {"info": "black", "success": "#2e7d32", "warning": "#e65100", "error": "#c62828"}
@@ -1263,6 +1281,10 @@ class DashboardUI:
         assigned_targets = {r_id: self.hungarian_targets[t] for r_id, t in self.hungarian_assignment.items()
                             if t < len(self.hungarian_targets)}
         self._refresh_live_markers(self.canvas_hungarian, self.hungarian_live, now, assigned_targets)
+        try:
+            self.moving_formation.refresh(now)
+        except Exception as e:   # a drawing error must not stop the refresh loop (robot cards, video)
+            self.show_status(f"Moving formation display: {e}", "error")
 
         r_id = self.selected_robot_id.get()
         if r_id in self.swarm_states:

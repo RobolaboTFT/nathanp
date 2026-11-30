@@ -20,6 +20,7 @@ from ui.dashboard import DashboardUI
 from core.helpers import Helper, HelperProcesses
 from vision.swarm_map import SwarmMap
 from vision.recorder import TrialRecorder, place_in_panel, PANEL_W, PANEL_H
+from core.formation_runner import FormationRunner, POSITION_STALE_S
 
 # Relative paths (config.json, best9.pt, ...) are resolved from this folder, whatever the launch directory
 os.chdir(os.path.dirname(os.path.abspath(__file__)))
@@ -74,6 +75,7 @@ class SwarmOrchestrator:
             # Same free space between the hulls as the simulator's default (60 px for robots 33 px wide):
             # the real robots, thrusters included, are 53 px wide ("robot_radius" 40 in config.json)
             self.ui.swarm_spacing_var.set("80")
+            self.ui.moving_formation.spacing_var.set("80")
         self.ui.set_helpers([h.name for h in self.helpers.helpers])
         # With the camera, the virtual lidar needs each robot's "Motor 1 up" reference of the session
         self.compass_up: Dict[int, float] = {}
@@ -93,6 +95,15 @@ class SwarmOrchestrator:
                                   pool=vl_cfg.get("pool"), walls=walls,
                                   heading_sign=1.0 if vl_cfg.get("heading_sign", 1) >= 0 else -1.0, sim=simulation)
         self.recorder = TrialRecorder()
+
+        # Moving formation (camera positions): same pool and walls as the lidar map, in camera px.
+        # Margin around each robot center: its radius (camera px) + 10 px
+        pool = vl_cfg.get("pool") or [0, 0, frame_size[0], frame_size[1]]
+        self.formation = FormationRunner(self._formation_send, tuple(pool), [tuple(w) for w in walls],
+                                         margin=radius / k + 10.0)
+        self.ui.set_formation_area(tuple(pool), [tuple(w) for w in walls], radius / k + 10.0,
+                                   self.formation.params)
+
         self.latest_raw_frame = None
         self.latest_ui_frame = None     # last annotated frame from the vision thread, for the interface
         self._shown_ui_frame = None
@@ -155,6 +166,9 @@ class SwarmOrchestrator:
         self.ui.on_video_toggle = self._handle_video_toggle
         self.ui.on_map_toggle = self._handle_map_toggle
         self.ui.on_optimized_shape_request = self._handle_optimized_shape_request
+        self.ui.on_formation_start = self.start_formation
+        self.ui.on_formation_stop = self.stop_formation
+        self.ui.formation_view = self.formation.view
         
         # Vision > Network & UI
         self.vision.on_robot_detected = self._handle_robot_detected
@@ -271,6 +285,9 @@ class SwarmOrchestrator:
         for r_id, robot in snap["robots"].items():
             if r_id in self.swarm_states:
                 robot["state"] = self.swarm_states[r_id].state.name
+        formation = self.formation.log_entry()
+        if formation is not None:
+            snap["formation"] = formation
         return snap
 
     def _media_loop(self):
@@ -372,6 +389,60 @@ class SwarmOrchestrator:
 
         return {robot_ids[i]: int(j) for i, j in zip(row_ind, col_ind)}
 
+    # ==========================================
+    # MOVING FORMATION
+    # ==========================================
+
+    FORMATION_PERIOD_MS = 200   # 5 Hz: about every camera position (~7 Hz), no need to go faster
+
+    def _detected_positions(self) -> Dict[int, Any]:
+        """robot_id -> (x, y) on the video, or None if not detected for POSITION_STALE_S."""
+        now = time.time()
+        return {r: (s.x_pos, s.y_pos) if s.x_pos >= 0 and now - s.last_detection < POSITION_STALE_S else None
+                for r, s in self.swarm_states.items()}
+
+    def start_formation(self, shape: str, spacing: float, end, start=None, orientation_deg=None,
+                        v_max=None) -> list:
+        """Starts a moving formation with every robot detected now. end / start: (x, y) on the video
+        (start: the robots' centroid if None). Returns the problems ([] = started)."""
+        detected = {r: p for r, p in self._detected_positions().items() if p is not None}
+        problems = self.formation.start(shape, spacing, tuple(end), detected,
+                                        tuple(start) if start is not None else None, orientation_deg, v_max)
+        if problems:
+            logger.warning("Formation not started: " + "; ".join(problems))
+        return problems
+
+    def stop_formation(self):
+        self.formation.stop("stopped from the interface")
+
+    def _formation_send(self, robot_id: int, param: str, payload):
+        """Commands of the formation runner, kept in the in-memory state like the interface's."""
+        state = self.swarm_states.get(robot_id)
+        if state is not None:
+            if param == "desired_pos":
+                x, y = (float(v) for v in str(payload).split(","))
+                state.update_parameter("desired_x_pos", x)
+                state.update_parameter("desired_y_pos", y)
+            else:
+                state.update_parameter(param, payload)
+        self.mqtt.publish(f"Nemo{robot_id}/{param}", payload)
+
+    def _formation_loop(self):
+        """Every FORMATION_PERIOD_MS: one step of the running formation (nothing if none)."""
+        try:
+            if self.formation.running:
+                # A robot put in another mode from the interface (Stop all, a click...) ends the run
+                left = [r for r in self.formation.robot_ids
+                        if self.swarm_states[r].state != ControlState.POSITION]
+                if left:
+                    self.formation.stop("mode changed for " + ", ".join(f"Nemo{r}" for r in left), keep=left)
+                else:
+                    self.formation.tick(self._detected_positions(), time.time())
+        except Exception as e:
+            logger.error(f"Formation: {e}")
+            self.formation.stop(f"error: {e}")
+        self.root.after(self.FORMATION_PERIOD_MS, self._formation_loop)
+
     def _handle_picture_toggle(self, is_recording: bool):
         """Activate or deactivate the picture recording mode."""
         self.is_recording_pictures = is_recording
@@ -465,6 +536,7 @@ class SwarmOrchestrator:
         self._reported_stops = set()
         self._helpers_loop()
         self._media_loop()
+        self._formation_loop()
 
         # Connect to the broker right away (the Connect button stays, to change broker)
         self.ui.show_status(f"Connecting to {self.mqtt.broker_ip}:{self.mqtt.broker_port}...")
@@ -499,6 +571,7 @@ class SwarmOrchestrator:
         self._shut_down = True
         logger.info("Application shutdown requested...")
         self.helpers.stop()  # first, so the swarm node sends no more commands
+        self.formation.stop("shutdown")   # no more targets (every robot gets STOP just below anyway)
         summary = self.recorder.stop()   # close the video file properly
         if summary:
             logger.info(f"Trial video saved: {summary['video']}")
