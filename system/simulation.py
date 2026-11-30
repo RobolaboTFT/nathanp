@@ -31,6 +31,9 @@ WALLS = [
     pygame.Rect(_wall_x, 0, WALL_THICKNESS, _gap_top),                                # upper part
     pygame.Rect(_wall_x, _gap_top + WALL_GAP, WALL_THICKNESS, HEIGHT - _gap_top - WALL_GAP),  # lower part
 ]
+# --no-wall: an empty pool (no wall to collide with, see or draw), only its edges
+if "--no-wall" in sys.argv:
+    WALLS = []
 
 # --- Settings shared with the dashboard (config.json): frame, broker and robot list ---
 try:

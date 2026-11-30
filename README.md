@@ -149,6 +149,7 @@ cd system
 | `python main.py --sim --virtual-lidar`   | simulator without lidar + virtual lidar + swarm node (rehearsal of the pool) |
 | `--no-swarm` (add to any command)        | no virtual lidar and no swarm node                                          |
 | `--no-helpers` (add to any command)      | nothing: start the other programs by hand                                   |
+| `--no-wall` (add to any command)         | no virtual wall: only the pool edges (simulator, virtual lidar, map, video). `--wall` (default) keeps them |
 
 Their output goes to `system/logs/<name>.log`, and the status bar of the dashboard shows each of them in green while it runs, red when it stopped. Do not start a program by hand while `main.py` also starts it (use `--no-helpers`): two swarm nodes would both send commands.
 

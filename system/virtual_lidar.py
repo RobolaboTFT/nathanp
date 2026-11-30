@@ -21,6 +21,7 @@ A robot without a compass_up for this session gets no scan, so it does not move 
 Usage:  started by main.py, or by hand: python3 virtual_lidar.py
         --sim  rehearsal with "simulation.py --no-lidar": the simulated compass already gives the heading
                on the video (no compass_up needed), and the simulator's walls are added.
+        --no-wall  no wall at all (neither config.json's nor the simulator's): only the pool edges.
 
 Settings (config.json, key "virtual_lidar", all optional, camera px and degrees):
   "pool": [left, top, right, bottom]     edges of the pool in the image (default: the whole frame)
@@ -149,7 +150,7 @@ class VirtualLidar:
         return " | ".join(rows)
 
 
-def lidar_from_config(config: dict, sim: bool = False) -> VirtualLidar:
+def lidar_from_config(config: dict, sim: bool = False, walls: bool = True) -> VirtualLidar:
     frame = config.get("frame", {})
     frame_size = (frame.get("width", 640), frame.get("height", 360))
     swarm = config.get("swarm", {})
@@ -171,6 +172,8 @@ def lidar_from_config(config: dict, sim: bool = False) -> VirtualLidar:
             wall = (w.left * kx, w.top * ky, w.right * kx, w.bottom * ky)
             if not any(all(abs(a - b) < 0.5 for a, b in zip(wall, old)) for old in lidar.walls):
                 lidar.walls.append(wall)
+    if not walls:
+        lidar.walls = []
     return lidar
 
 
@@ -181,7 +184,7 @@ def main():
             config = json.load(f)
     except (OSError, ValueError):
         config = {}
-    lidar = lidar_from_config(config, sim="--sim" in sys.argv)
+    lidar = lidar_from_config(config, sim="--sim" in sys.argv, walls="--no-wall" not in sys.argv)
     network = config.get("network", {})
     broker, port = network.get("broker_ip", "localhost"), network.get("broker_port", 1883)
 

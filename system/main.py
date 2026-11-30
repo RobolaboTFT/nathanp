@@ -33,8 +33,9 @@ class SwarmOrchestrator:
     Orchastrator : links vision, network, GUI, and in-memory robot states.
     """
     def __init__(self, simulation: bool = False, virtual_lidar_in_sim: bool = False,
-                 swarm: bool = True, helpers: bool = True):
+                 swarm: bool = True, helpers: bool = True, walls: bool = True):
         self.simulation = simulation
+        self.walls_enabled = walls   # False (--no-wall): no virtual wall, only the pool edges
         self.config = self._load_config()
         self.helpers = HelperProcesses(self._helper_list(simulation, virtual_lidar_in_sim, swarm) if helpers else [],
                                        workdir=os.path.dirname(os.path.abspath(__file__)))
@@ -85,6 +86,8 @@ class SwarmOrchestrator:
         walls = list(vl_cfg.get("walls", []))
         if simulation and not walls:
             walls = [[313.33, 0, 326.67, 130], [313.33, 230, 326.67, 360]]
+        if not self.walls_enabled:
+            walls = []
         radius = 25.0 if simulation else swarm_cfg.get("robot_radius", 25.0)   # the simulated robots keep their size
         self.swarm_map = SwarmMap(list(self.swarm_states), frame_size, radius / k,
                                   pool=vl_cfg.get("pool"), walls=walls,
@@ -110,14 +113,15 @@ class SwarmOrchestrator:
     def _helper_list(self, simulation: bool, virtual_lidar_in_sim: bool, swarm: bool) -> list:
         """Programs to start with the dashboard (see the options at the end of this file)."""
         helpers = []
+        no_wall = [] if self.walls_enabled else ["--no-wall"]
         if simulation:
-            helpers.append(Helper("simulator", "simulation.py", ["--no-lidar"] if virtual_lidar_in_sim else []))
+            helpers.append(Helper("simulator", "simulation.py", (["--no-lidar"] if virtual_lidar_in_sim else []) + no_wall))
         if swarm:
             # No lidar on the real robots yet: their scans are built from the camera, unless
             # config.json says "virtual_lidar": {"enabled": false}
             real_virtual = self.config.get("virtual_lidar", {}).get("enabled", True)
             if (simulation and virtual_lidar_in_sim) or (not simulation and real_virtual):
-                helpers.append(Helper("virtual lidar", "virtual_lidar.py", ["--sim"] if simulation else []))
+                helpers.append(Helper("virtual lidar", "virtual_lidar.py", (["--sim"] if simulation else []) + no_wall))
             # --sim: the simulated robots push exactly along their heading (no thrust offset)
             helpers.append(Helper("swarm node", "swarm_node.py", ["--sim"] if simulation else []))
         return helpers
@@ -516,8 +520,11 @@ if __name__ == "__main__":
     # --no-swarm    no virtual lidar / swarm node (normal control only)
     # --no-helpers  start nothing else (programs started by hand, as before)
     # --video FILE  a recorded video instead of the camera (test of the vision without the pool)
+    # --wall        with the virtual walls (default): config.json "virtual_lidar.walls", the simulator's wall in --sim
+    # --no-wall     without them: only the pool edges (simulator, virtual lidar, lidar map and video)
     app = SwarmOrchestrator(simulation="--sim" in sys.argv,
                             virtual_lidar_in_sim="--virtual-lidar" in sys.argv,
                             swarm="--no-swarm" not in sys.argv,
-                            helpers="--no-helpers" not in sys.argv)
+                            helpers="--no-helpers" not in sys.argv,
+                            walls="--no-wall" not in sys.argv)
     app.start()
