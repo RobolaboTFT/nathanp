@@ -56,6 +56,7 @@ class RobotLink:
     params: SwarmParams = field(default_factory=SwarmParams)
     neighbours: int = 0
     last_cmd: Optional[Tuple[float, float]] = None
+    cmd_time: float = -math.inf        # when the last command was computed (for the brain's output filter)
 
 
 class SwarmNode:
@@ -143,8 +144,12 @@ class SwarmNode:
             if (link.heading is None or now - link.scan_time > SCAN_STALE_S
                     or now - link.heading_time > HEADING_STALE_S):
                 link.last_cmd = None
+                link.cmd_time = -math.inf
                 continue
-            direction, thrust = link.brain.command(link.params, link.heading)
+            # dt for the brain's output filter; a gap (stale inputs, first command) restarts it unfiltered
+            dt = now - link.cmd_time if now - link.cmd_time < 0.5 else 0.0
+            link.cmd_time = now
+            direction, thrust = link.brain.command(link.params, link.heading, dt)
             link.last_cmd = (math.degrees(direction) % 360, thrust)   # wanted direction (map and log)
             sent = (link.last_cmd[0] - self.thrust_offset[link.robot_id]) % 360
             out.append((f"Nemo{link.robot_id}/swarm_cmd", f"{sent:.1f},{thrust:.3f}"))

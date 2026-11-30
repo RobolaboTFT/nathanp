@@ -49,9 +49,9 @@ float mx_min, mx_max, my_min, my_max;
 float calib_progress = 0;
 
 float data = 0;
-float Kp1 = 0, Kp2 = 0, Kp3 = 0;
-float Ki1 = 0, Ki2 = 0;
-float Kd1 = 0, Kd2 = 0, Kd3 = 0;
+float Kp1 = 0.03, Kp2 = 0, Kp3 = 0;
+float Ki1 = 0.01, Ki2 = 0;
+float Kd1 = 0.01, Kd2 = 0, Kd3 = 0;
 
 float x_pos = 0, y_pos = 0;
 int state = 3;
@@ -471,8 +471,14 @@ void onWifiConnect(WiFiEvent_t event, WiFiEventInfo_t info) {
 }
 
 void onWifiDisconnect(WiFiEvent_t event, WiFiEventInfo_t info) {
-  Serial.println("WiFi lost connection, reconnecting...");
-  wifiReconnectTimer.once(2, connectToWifi);
+  // Reason codes: 201 = SSID not found (wrong name, 5 GHz only, out of range),
+  // 202/15/204 = auth/handshake failure (wrong password or WPA3-only), 200 = beacon timeout,
+  // 203 = association refused by the router (MAC filter, client limit, WPA3/PMF), 8 = we left on purpose
+  uint8_t reason = info.wifi_sta_disconnected.reason;
+  // Reason 8 is the echo of our own WiFi.disconnect(): reconnecting on it would cut the attempt in progress
+  if (reason == WIFI_REASON_ASSOC_LEAVE) return;
+  Serial.printf("WiFi lost connection (reason %d), reconnecting in 5 s...\n", reason);
+  wifiReconnectTimer.once(5, connectToWifi);
 }
 
 void setup() {
@@ -488,6 +494,11 @@ void setup() {
   compass.init();
   compass.enableDefault();
 
+  WiFi.mode(WIFI_STA);
+  WiFi.persistent(false);       // don't rewrite credentials to flash on every attempt
+  WiFi.setAutoReconnect(false); // our onWifiDisconnect handles retries; two retry loops fight each other
+  Serial.print("MAC: ");
+  Serial.println(WiFi.macAddress());
   WiFi.onEvent(onWifiConnect, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.onEvent(onWifiDisconnect, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
   connectToWifi();

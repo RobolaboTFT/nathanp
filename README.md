@@ -522,7 +522,7 @@ dashboard ── compass_up (Motor 1 up, real robots) ──► swarm node + vir
 | **Avoid**     | Stay still, only move away from anything closer than 30 simulator px to the hull.                       |
 | **Aggregate** | Gather and keep the spacing with their direct neighbours (spring + damper).                              |
 | **Disperse**  | Push each other away up to the spacing, to cover the area.                                               |
-| **Flock**     | Aggregate, match the speed of the neighbours, travel together toward the heading, and stop before a wall. When a wall blocks the heading, each robot looks in its scan for the closest direction that leads past the wall (a door) and goes that way; a flat wall offers none, so the flock still stops. Neighbours may slow a robot down but not pull it backwards against the heading, so a group stuck behind a wall does not hold back the robot already in the door. |
+| **Flock**     | Aggregate, match the speed of the neighbours, travel together toward the heading, and stop before a wall. When a wall blocks the heading, each robot looks in its scan for the closest direction that leads past the wall (a door) and goes that way; a robot too far to the side of the door to fit through at an angle first slides along the wall until it faces it. A flat wall offers no opening, so the flock still stops. Neighbours may slow a robot down but not pull it backwards against the heading, so a group stuck behind a wall does not hold back the robot already in the door. |
 
 In every behaviour, a robot brakes when a wall gets closer, and pushes away from a neighbour or an obstacle that is too close. In the simulator, the four behaviours run with 0 collisions. Spacing and heading are set in the **Lidar swarm** box; the speed is the **Level** slider.
 
@@ -566,7 +566,7 @@ In `config.json`, all optional:
 | `virtual_lidar.walls`             | Obstacles in the pool, list of `[left, top, right, bottom]`. Keep `[]` unless there is a real one.                                            |
 | `virtual_lidar.rate_hz` `rays` `max_range` | 10 scans per second at most, 360 rays, 266.67 frame units (the simulated lidar's range). Leave them. A scan is only sent from a new camera position, within 20 ms of its arrival, and at most `rate_hz` times per second per robot, so the swarm node measures speeds over the real interval. |
 
-The gains of the behaviours (safety distance, spring, braking...) are constants at the top of the behaviour part of `core/swarm.py`. They are tuned for the simulator; expect to adjust them in the pool, then restart the dashboard.
+The gains of the behaviours (safety distance, spring, braking...) are constants at the top of the behaviour part of `core/swarm.py`. They were first tuned for the simulator, then adjusted after the pool trials of 2026-11-23 (filtered speeds, filtered command, stronger migration); expect to adjust them in the pool, then restart the dashboard.
 
 ### 10.6 Recording a trial
 

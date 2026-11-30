@@ -5,6 +5,7 @@ Frame used everywhere in this file: the robot's own frame, x pointing along its 
 y to its left, angles counterclockwise from the heading (same as the lidar rays).
 Distances are in the unit of the scan (simulator px for now).
 """
+import bisect
 import math
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -197,8 +198,10 @@ K_OBSTACLE = 1.0         # thrust away from an obstacle touching the hull (fades
 K_SPACING = 0.012        # thrust per px of spacing error (spring between neighbours)
 MAX_SPACING_ERROR = 60.0 # px, a far neighbour does not pull harder than this
 K_DAMPING = 0.010        # thrust per px/s of approach speed along the line between two robots
-K_ALIGN = 0.006          # flock: thrust per px/s of relative speed (match the neighbours' velocity)
-K_MIGRATION = 0.35       # flock: constant thrust toward the flock heading
+K_ALIGN = 0.002          # flock: thrust per px/s of relative speed (match the neighbours' velocity). 0.006 until
+                         # 2026-11-27: all robots already share the heading (compass), so alignment mostly added noise
+K_MIGRATION = 0.55       # flock: constant thrust toward the flock heading (0.35 until 2026-11-27: the real
+                         # robots only used ~0.2 of thrust toward the heading, the rest went into the social forces)
 NEIGHBOUR_RANGE = 250.0  # px, farther neighbours are ignored (local rules only)
 SPRING_RANGE = 1.3       # the spacing spring only links neighbours closer than spacing * this (lattice):
                          # pulling on every visible robot would squeeze the group tighter than the spacing
@@ -208,8 +211,10 @@ K_COHESION = 0.15        # weak constant pull toward neighbours beyond the sprin
 WALL_SECTORS = 24        # 15° sectors
 BRAKE_DISTANCE = 120.0   # px of free space: closer walls are watched for approach speed
 K_WALL_BRAKE = 0.02      # thrust per px/s of approach speed toward a close wall
-WALL_SPEED_DEADBAND = 8.0  # px/s, slower approaches are lidar noise (1 px noise / 0.1 s between scans)
-WALL_SMOOTHING = 0.3     # weight of the newest approach speed measurement
+WALL_SPEED_DEADBAND = 12.0 # px/s, slower approaches are noise. With the virtual lidar the camera gives ~1 camera px
+                          # = 1.5 px of noise every ~0.12 s: ~15 px/s of noise on one raw measurement, more than
+                          # the real robots' speed (~10 px/s). After the filter below it drops to a few px/s.
+WALL_SPEED_TAU = 0.5     # s, time constant of the low-pass filter on the approach speeds
 # Flock: finding an opening. When a wall blocks the way toward the flock heading, the robot looks
 # in its scan for the closest direction to the heading through which it fits PAST the wall's plane
 # (a door), and migrates that way. A flat wall offers no such direction, so the flock still stops there.
@@ -220,13 +225,26 @@ OPENING_MAX_ANGLE = 75.0   # degrees, widest detour from the heading
 OPENING_STEP = 5.0         # degrees between tested directions
 OPENING_MARGIN = 8.0       # px of side clearance on top of the robot radius
 OPENING_DEPTH = 50.0       # px, the free path must reach this far beyond the blocking wall's plane
+# When no direction from where the robot stands gets through (it is off to the side of the door: a door
+# of 150 px seen at 60° is only 75 px wide, less than the robot needs), it slides along the wall to the
+# closest point facing the door, then goes straight through. Without it a robot beside the door pushed
+# into the wall and waited for noise to move it (Nemo4 stuck ~100 s at the door post, 2026-11-23).
+OPENING_SLIDE_RANGE = 300.0  # px, farthest sideways shift looked at
+OPENING_SLIDE_STEP = 6.0     # px between tested shifts
+OPENING_STANDOFF = 60.0      # px, distance to the wall kept while sliding (center to wall)
 # Flock: the neighbours may slow a robot down but not pull it backwards against the migration.
 # The spacing spring (up to K_SPACING x MAX_SPACING_ERROR = 0.72) is stronger than the migration
-# (0.35): neighbours stuck behind a wall would pull the robot already in the door back to them.
+# (0.55): neighbours stuck behind a wall would pull the robot already in the door back to them.
 # Their pull opposite to the travel direction is capped below the migration, so the robot keeps a
 # small net advance and the group can stretch into a line through a narrow passage.
 # The hull safety (a neighbour too close ahead) is never capped.
 MAX_BACK_PULL = 0.8 * K_MIGRATION
+# Command output. The thrust vector is low-pass filtered in the fixed (compass) frame before being sent:
+# what is left of the scan noise would otherwise flip the direction from one command to the next. Each
+# flip reverses some thrusters, and the firmware's reversal guard then holds them at neutral (ramp down
+# + REVERSE_PAUSE_MS): ~2 reversals per second and per robot in the pool trials of 2026-11-23.
+COMMAND_TAU = 0.3        # s, time constant of the filter (the real robots take ~1.5 s to reach their speed)
+MIN_THRUST = 0.06        # below this, send 0: the direction of a tiny vector is noise and would reverse thrusters
 
 
 @dataclass
@@ -245,7 +263,10 @@ class NeighbourTracker:
     and estimates their relative speed. A neighbour lost for a scan or two is kept and extrapolated."""
     GATE = 30.0        # px, farthest a neighbour can move between two scans and still be matched
     MAX_MISSED = 2     # scans before a lost neighbour is forgotten
-    SMOOTHING = 0.5    # weight of the newest speed measurement (noise filter)
+    SPEED_TAU = 0.5    # s, time constant of the low-pass filter on the speeds. Speeds come from differences of
+                       # positions between scans: 1.5 px of noise over ~0.12 s is ~15 px/s, more than the real
+                       # robots' speed. Unfiltered, the damping and alignment turned that noise into commands
+                       # changing direction every scan (pool trials of 2026-11-23).
 
     def __init__(self):
         self.tracks: List[Track] = []
@@ -261,7 +282,7 @@ class NeighbourTracker:
             t, (x, y) = self.tracks[i], detections[j]
             if dt > 0:
                 vx, vy = (x - t.x) / dt, (y - t.y) / dt
-                k = self.SMOOTHING if t.seen > 1 else 1.0
+                k = 1.0 - math.exp(-dt / self.SPEED_TAU) if t.seen > 1 else 0.5
                 t.vx, t.vy = t.vx + k * (vx - t.vx), t.vy + k * (vy - t.vy)
             t.x, t.y, t.seen, t.missed = x, y, t.seen + 1, 0
         for i, t in enumerate(self.tracks):
@@ -288,6 +309,7 @@ class SwarmBrain:
         self.obstacles_compass: List[Tuple[float, float]] = []
         self.walls = {}          # sector -> (distance to the closest echo, unit vector toward it)
         self.wall_approach = {}  # sector -> approach speed (px/s, > 0 = getting closer), filtered
+        self.smoothed = (0.0, 0.0)  # filtered thrust vector, compass frame
 
     def on_scan(self, perception: Perception, heading_deg: float, dt: float):
         """New lidar turn: everything goes to the compass frame (rotation by the compass heading)."""
@@ -311,32 +333,42 @@ class SwarmBrain:
         for k, (d, u) in walls.items():
             if k in self.walls and dt > 0:
                 measured = (self.walls[k][0] - d) / dt
-                old = self.wall_approach.get(k, measured)
-                approach[k] = old + WALL_SMOOTHING * (measured - old)
+                old = self.wall_approach.get(k)
+                approach[k] = measured * 0.5 if old is None else \
+                    old + (1.0 - math.exp(-dt / WALL_SPEED_TAU)) * (measured - old)
         self.walls, self.wall_approach = walls, approach
 
-    def command(self, params: SwarmParams, heading_deg: float) -> Tuple[float, float]:
-        """Returns (direction in radians in the robot frame, thrust 0..1)."""
+    def command(self, params: SwarmParams, heading_deg: float, dt: float = 0.0) -> Tuple[float, float]:
+        """Returns (direction in radians in the robot frame, thrust 0..1).
+        dt: time since the previous command, for the output filter (0 = no filtering)."""
         fx, fy = self._obstacle_force()
         travel = self._opening(math.radians(params.heading)) if params.behaviour == Behaviour.FLOCK else None
         nfx, nfy = self._neighbour_force(params, travel)
         fx, fy = fx + nfx, fy + nfy
         if params.behaviour == Behaviour.FLOCK:
-            mx, my = self._migration(params.heading)
+            mx, my = self._migration(travel)
             fx, fy = fx + mx, fy + my
         bx, by = self._wall_brake()
         fx, fy = fx + bx, fy + by
+        n = math.hypot(fx, fy)
+        if n > 1.0:
+            fx, fy = fx / n, fy / n      # saturate before filtering, as the robot will
+        if dt > 0:
+            a = 1.0 - math.exp(-dt / COMMAND_TAU)
+            sx, sy = self.smoothed
+            fx, fy = sx + a * (fx - sx), sy + a * (fy - sy)
+        self.smoothed = (fx, fy)
         thrust = math.hypot(fx, fy)
-        if thrust < 1e-3:
+        if thrust < MIN_THRUST:
             return 0.0, 0.0
         # Compass frame -> robot frame
         return math.atan2(fy, fx) - math.radians(heading_deg), min(1.0, thrust)
 
-    def _migration(self, heading_deg: float) -> Tuple[float, float]:
-        """Constant pull toward the flock heading (or the opening found toward it), minus its part
+    def _migration(self, h: float) -> Tuple[float, float]:
+        """Constant pull along h (radians, compass frame: the flock heading or the opening found toward
+        it, see _opening), minus its part
         going into a close wall in the way (fully removed at contact): the flock stops at a wall instead
         of being pushed into it. Walls beside the path (the posts of a door being crossed) do not count."""
-        h = self._opening(math.radians(heading_deg))
         cx, cy = math.cos(h), math.sin(h)
         mx, my = K_MIGRATION * cx, K_MIGRATION * cy
         half_width = self.robot_radius + OPENING_MARGIN
@@ -366,9 +398,42 @@ class SwarmBrain:
                 free = min(free, max(0.0, along - self.robot_radius))
         return free
 
+    def _slide(self, h: float, blocked: float) -> Optional[float]:
+        """Direction (radians, compass frame) toward the closest point, shifted sideways from the robot,
+        from which the straight path along h leads past the blocking wall; None if there is none in range.
+        The robot keeps OPENING_STANDOFF from the wall while it slides."""
+        cx, cy = math.cos(h), math.sin(h)
+        nx, ny = -cy, cx                                    # sideways (left of the heading)
+        half_width = self.robot_radius + OPENING_MARGIN
+        needed = blocked + OPENING_DEPTH
+        # Echoes in the heading frame: one pass, then every tested shift is a bisect
+        ahead = []                                          # sideways position of echoes in the way ahead
+        room = {1: OPENING_SLIDE_RANGE, -1: OPENING_SLIDE_RANGE}   # free sideways travel on each side
+        for x, y in self.obstacles_compass:
+            along, lateral = x * cx + y * cy, x * nx + y * ny
+            if 0 < along < needed:
+                ahead.append(lateral)
+            if abs(along) < half_width and lateral != 0:    # the way sideways (pool edge, another wall)
+                side = 1 if lateral > 0 else -1
+                room[side] = min(room[side], abs(lateral) - half_width)
+        ahead.sort()
+        steps = int(OPENING_SLIDE_RANGE / OPENING_SLIDE_STEP)
+        for k in range(1, steps + 1):
+            for side in (1, -1):
+                shift = side * k * OPENING_SLIDE_STEP
+                if abs(shift) > room[side]:
+                    continue
+                i = bisect.bisect_right(ahead, shift - half_width)
+                if i < len(ahead) and ahead[i] < shift + half_width:
+                    continue                                # wall ahead of that point
+                forward = max(0.0, blocked - OPENING_STANDOFF)
+                return math.atan2(ny * shift + cy * forward, nx * shift + cx * forward)
+        return None
+
     def _opening(self, h: float) -> float:
         """Migration direction (radians, compass frame): the heading, or, when a wall closer than
-        OPENING_LOOKAHEAD blocks it, the direction closest to it that leads past that wall's plane."""
+        OPENING_LOOKAHEAD blocks it, the direction closest to it that leads past that wall's plane,
+        or else the way along the wall to the point facing an opening (_slide)."""
         # Only a wall triggers the search (a neighbour ahead moves out of the way by itself)
         blocked = self._free_length(math.cos(h), math.sin(h), neighbours=False)
         if blocked > OPENING_LOOKAHEAD:
@@ -381,7 +446,8 @@ class SwarmBrain:
             for a in (h + delta, h - delta):
                 if self._free_length(math.cos(a), math.sin(a)) >= needed:
                     return a
-        return h
+        slide = self._slide(h, blocked)
+        return h if slide is None else slide
 
     def _wall_brake(self) -> Tuple[float, float]:
         """Brakes when a close wall gets closer: thrust away from it, proportional to the approach speed.
