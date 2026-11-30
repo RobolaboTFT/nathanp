@@ -23,3 +23,6 @@ logs/
 
 # Trial videos and logs (Record video)
 system/Videos/
+
+# PID step tests (step_test.py)
+system/pid_tests/

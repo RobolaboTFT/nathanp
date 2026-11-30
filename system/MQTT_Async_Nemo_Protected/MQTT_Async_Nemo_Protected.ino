@@ -115,6 +115,22 @@ volatile bool pid_fresh = true;   // true right after resetval(): skip derivativ
 float d_heading_filt = 0;
 
 // =====================================================================
+// PID TELEMETRY (for tuning, see step_test.py)
+// <name>/telemetry_on = N switches it on for N seconds (0 = off, at most 600): it then stops by
+// itself, so a test script that dies does not leave it running. While on, every TELEMETRY_PERIOD_MS
+// the robot publishes one line on <name>/telemetry (format in the README, section "PID telemetry"):
+//   1,t_ms,state,setpoint,measured,error,p,i,d,M1,M2,M3,level
+// All values come from the same control step. setpoint/error/p/i/d are "nan" when no heading PID
+// runs (states 3 and 4). Off by default: the usual topics and the dashboard are unchanged.
+// =====================================================================
+const unsigned long TELEMETRY_PERIOD_MS = 20;
+volatile unsigned long telemetry_until = 0;  // millis() at which the telemetry stops (written by the MQTT task)
+volatile bool telemetry_on = false;
+unsigned long lastTelPub = 0;
+unsigned long tel_ms = 0;                     // millis() of the control step the values below come from
+float tel_setpoint = NAN, tel_error = NAN, tel_p = NAN, tel_i = NAN, tel_d = NAN;
+
+// =====================================================================
 // POSITION LOOP (state 2) - runs only when a new camera position arrives
 // The dashboard publishes <name>/x_pos then <name>/y_pos for each YOLO detection.
 // A complete (x, y) pair = one new sample. The outer loop (direction + speed) is
@@ -233,6 +249,18 @@ float headingDerivative(float err, float dt_s) {
   float d = wrap180(err - previouserror) / dt_s;
   d_heading_filt += D_FILTER * (d - d_heading_filt);
   return d_heading_filt;
+}
+
+// Heading PID of states 0, 1, 2 and 5: updates the integral (with anti-windup) and returns the
+// normalized force. Each term is kept for the telemetry topic.
+float headingPid(float setpoint, float err) {
+  integral = clampIntegral(integral + err * dt, Ki1, I_TERM_MAX_FORCE);
+  tel_setpoint = setpoint;
+  tel_error = err;
+  tel_p = err * Kp1;
+  tel_i = integral * Ki1;
+  tel_d = headingDerivative(err, dt) * Kd1;
+  return tel_p + tel_i + tel_d;
 }
 
 // Take the latest complete (x, y) pair from the MQTT task, if any.
@@ -389,6 +417,9 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
     return; // Exit function so we don't try to parse this string as a float
   }
 
+  // Echo of our own telemetry line (we subscribe to <name>/#): not a command
+  if (String(topic) == robotName + "/telemetry") return;
+
   // Swarm command from the swarm node: "direction_deg,thrust" (two values, so not a single float)
   if (String(topic) == robotName + "/swarm_cmd") {
     int comma = message.indexOf(',');
@@ -471,6 +502,11 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
   else if (String(topic) == robotName + "/jump_margin") { JUMP_MARGIN = constrain(data, 0.0f, 640.0f); }
   else if (String(topic) == robotName + "/relock_count") { RELOCK_COUNT = constrain(int(data), 1, 100); }
   else if (String(topic) == robotName + "/swarm_cmd_timeout_ms") { SWARM_CMD_TIMEOUT_MS = (unsigned long)constrain(data, 100.0f, 5000.0f); }
+  else if (String(topic) == robotName + "/telemetry_on") {
+    float seconds = constrain(data, 0.0f, 600.0f);
+    telemetry_until = millis() + (unsigned long)(seconds * 1000);
+    telemetry_on = seconds > 0;
+  }
 }
 
 void connectToMqtt() {
@@ -573,6 +609,10 @@ void loop() {
     if (heading < 0) heading += 2 * PI;
     measured_orientation = heading * 180.0 / PI;
 
+    // Telemetry: no heading PID in this step until a state computes one (headingPid)
+    tel_ms = millis();
+    tel_setpoint = NAN; tel_error = NAN; tel_p = NAN; tel_i = NAN; tel_d = NAN;
+
     // New camera position? -> run the outer position loop once (state 2 only)
     if (takeNewPosition() && state == 2) { updatePositionLoop(); }
 
@@ -580,8 +620,7 @@ void loop() {
       dir_theta = desired_direction * pi / 180;
       // NB: C fmod() keeps the sign, so the old fmod(x+180,360)-180 gave -350 instead of +10
       headingerror = wrap180(desired_orientation - measured_orientation);
-      integral = clampIntegral(integral + headingerror * dt, Ki1, I_TERM_MAX_FORCE);
-      float pid1 = headingerror * Kp1 + integral * Ki1 + headingDerivative(headingerror, dt) * Kd1;
+      float pid1 = headingPid(desired_orientation, headingerror);
 
       F1 = 2 * cos(dir_theta) / sqrt(3) + pid1;
       F2 = -(cos(dir_theta) + sqrt(3) * sin(dir_theta)) / sqrt(3) + pid1;
@@ -602,8 +641,7 @@ void loop() {
     else if (state == 1) {
       // Shortest-way rotation error (was not wrapped at all before: 355 deg -> 5 deg gave -350)
       float roterror = wrap180(desired_rotation - measured_orientation);
-      integral = clampIntegral(integral + roterror * dt, Ki1, I_TERM_MAX_FORCE);
-      float u = roterror * Kp1 + integral * Ki1 + headingDerivative(roterror, dt) * Kd1;
+      float u = headingPid(desired_rotation, roterror);
       // Same scale as states 0 and 2: u is a normalized force, converted with the same 90 * sqrt(3)/2 factor
       M1 = 90 + u * 90 * sqrt(3) / 2; M2 = M1; M3 = M1;
       M1 = (M1 - 90) * level + 90; M2 = (M2 - 90) * level + 90; M3 = (M3 - 90) * level + 90;
@@ -620,8 +658,7 @@ void loop() {
       }
 
       headingerror = wrap180(desired_orientation - measured_orientation);
-      integral = clampIntegral(integral + headingerror * dt, Ki1, I_TERM_MAX_FORCE);
-      float pid1 = headingerror * Kp1 + integral * Ki1 + headingDerivative(headingerror, dt) * Kd1;
+      float pid1 = headingPid(desired_orientation, headingerror);
 
       F1 = 2 * cos(dir_theta) / sqrt(3) + pid1;
       F2 = -(cos(dir_theta) + sqrt(3) * sin(dir_theta)) / sqrt(3) + pid1;
@@ -661,8 +698,7 @@ void loop() {
 
       dir_theta = dir_deg * pi / 180;
       headingerror = wrap180(desired_orientation - measured_orientation);
-      integral = clampIntegral(integral + headingerror * dt, Ki1, I_TERM_MAX_FORCE);
-      float pid1 = headingerror * Kp1 + integral * Ki1 + headingDerivative(headingerror, dt) * Kd1;
+      float pid1 = headingPid(desired_orientation, headingerror);
 
       // Same mixing as state 0, translation scaled by the thrust
       F1 = thrust * 2 * cos(dir_theta) / sqrt(3) + pid1;
@@ -703,5 +739,17 @@ void loop() {
       mqttClient.publish((robotName + "/calib_progress").c_str(), 0, false, String(calib_progress).c_str());
     }
     lastPub = millis();
+  }
+
+  // PID telemetry: one line per TELEMETRY_PERIOD_MS, only while switched on (see telemetry_on)
+  // (only the MQTT task writes telemetry_on / telemetry_until, so a new request is never lost here)
+  bool tel_active = telemetry_on && (long)(millis() - telemetry_until) < 0;
+  if (tel_active && millis() - lastTelPub >= TELEMETRY_PERIOD_MS && robotName != "Unassigned") {
+    String line = "1," + String(tel_ms) + "," + String(state)
+                + "," + String(tel_setpoint, 2) + "," + String(measured_orientation, 2) + "," + String(tel_error, 2)
+                + "," + String(tel_p, 4) + "," + String(tel_i, 4) + "," + String(tel_d, 4)
+                + "," + String(M1, 1) + "," + String(M2, 1) + "," + String(M3, 1) + "," + String(level, 2);
+    mqttClient.publish((robotName + "/telemetry").c_str(), 0, false, line.c_str());
+    lastTelPub = millis();
   }
 }

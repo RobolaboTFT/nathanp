@@ -412,6 +412,24 @@ Start with every gain at 0 and tune one loop at a time, from the inside out. On 
 
 Tune in the simulator first. Its gains are not exactly the gains of the real robots, but it shows how each one acts.
 
+#### Measuring a step response (`step_test.py`)
+
+For the heading PID, `step_test.py` replaces "tuning by eye" with measured, comparable tests. It switches on the robot's [PID telemetry](#pid-telemetry-on-request), holds the current heading in ORIENTATION (state 1), sends a step of `desired_rotation`, records, then always ends with STOP, even after Ctrl-C.
+
+```bash
+cd system
+# one test: +90° from the current heading, 8 s recorded after the step, level 40 %
+../venv/bin/python step_test.py run --robot 3 --kp 0.03 --ki 0.01 --kd 0.01 --step 90 --note "battery full"
+# several tests on one figure, with their metrics
+../venv/bin/python step_test.py compare pid_tests/*Nemo3* --out kp_sweep.png
+# recompute the metrics and the figure of saved tests
+../venv/bin/python step_test.py analyse pid_tests/<folder>
+```
+
+Each test is saved in `system/pid_tests/<date>_<robot>_<gains>/`: `data.csv` (one row per telemetry line), `meta.json` (settings and metrics) and `response.png` (heading and setpoint, the P, I and D terms, the three motor commands). The metrics are the rise time (10 → 90 %), the overshoot, the settling time (±5 % of the step, at least ±2°), the steady-state error over the last second, the IAE (integral of the absolute error, one number to rank gains), the share of time with a motor at `max_cmd`, and the number of lost messages. Angles are unwrapped, so a step across north (350° → 80°) is measured correctly.
+
+Good practice: same water, same battery level and same starting conditions for the tests you compare, and at least 3 tests per set of gains, because the compass is noisy. Run it on a robot that no other program (formation, swarm node) is driving, with the dashboard open to press STOP. It also works with the simulator (`--robot 1` with `simulation.py` running), but the simulated PID has no anti-windup, no derivative filter and no ESC protection, so its responses are only indicative.
+
 ### 7.9 Safety rules shared by all the PIDs
 
 - Angle wrapping: every angle error takes the shortest way round (−180° to +180°). Going from 355° to 5° is a +10° error, not −350°.
@@ -423,7 +441,7 @@ Tune in the simulator first. Its gains are not exactly the gains of the real rob
 
 ## 8. MQTT reference
 
-All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every payload is a number sent as text, except the handshake, `calib_result`, `swarm_cmd` and `desired_pos` (two numbers) and `scan` (JSON).
+All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every payload is a number sent as text, except the handshake, `calib_result`, `swarm_cmd` and `desired_pos` (two numbers), `telemetry` (one line of numbers, see [PID telemetry](#pid-telemetry-on-request)) and `scan` (JSON).
 
 #### Dashboard → robot
 
@@ -448,6 +466,7 @@ All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every 
 | `calib_duration` `calib_spin`     | Calibration length (s) and spin power                                                    |
 | `swarm_cmd`                       | Sent by the swarm node, 20 times per second in state 5: `"direction_deg,thrust"`, direction in the robot frame (0 = heading, counterclockwise), thrust 0–1 |
 | `swarm_cmd_timeout_ms`            | Age after which a swarm command is dropped (100–5000 ms, default 1500)                   |
+| `telemetry_on`                    | Seconds of [PID telemetry](#pid-telemetry-on-request), 0–600 (0 = off). Off at boot      |
 
 #### Dashboard → swarm node and virtual lidar
 
@@ -470,6 +489,30 @@ The firmware ignores these topics.
 | `pos_rejected`         | Total camera positions rejected as outliers       |
 | `calib_progress`       | 0–100 %, during calibration only                  |
 | `calib_result`         | `"xo,yo,xs,ys"` or `"FAIL,<reason>"`              |
+
+#### PID telemetry (on request)
+
+For tuning (`step_test.py`, see [7.8](#78-tuning-the-gains)). `telemetry_on = N` makes the robot publish on `telemetry` every 20 ms for N seconds, then it stops by itself, so a script that crashes does not leave it running. Off at boot. The simulator offers the same topic.
+
+Payload, one line of 13 comma-separated values, all from the same control step:
+
+```text
+1,t_ms,state,setpoint,measured,error,p,i,d,M1,M2,M3,level
+```
+
+| Field          | Meaning                                                                                       |
+| :------------- | :-------------------------------------------------------------------------------------------- |
+| `1`            | Format version. A change of fields gets a new number, so old scripts refuse it instead of misreading it |
+| `t_ms`         | Robot clock (`millis()`), ms. Not synchronised with the PC: use it for durations only        |
+| `state`        | 0–5                                                                                           |
+| `setpoint`     | Heading the PID aims at: `desired_rotation` in state 1, `desired_orientation` in states 0, 2 and 5. `nan` in states 3 and 4 (no heading PID) |
+| `measured`     | Compass heading, degrees 0–360                                                                |
+| `error`        | `setpoint − measured`, the short way round (−180 to 180), degrees                             |
+| `p` `i` `d`    | The three terms of the heading PID (`Kp1`, `Ki1`, `Kd1`), in force units. Their sum is the turning force. `nan` like `setpoint` |
+| `M1` `M2` `M3` | Commands actually sent to the ESCs, after the protection (90 = neutral)                       |
+| `level`        | Motor level, 0–1                                                                              |
+
+The other programs ignore this topic: the dashboard, the swarm node, the virtual lidar and the ROS 2 adapter only read single numbers, and the firmware ignores its own echo. The usual telemetry topics above are unchanged.
 
 #### Lidar scans (10 times per second)
 

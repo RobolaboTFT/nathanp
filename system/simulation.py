@@ -63,6 +63,11 @@ LIDAR_DROPOUT = 0.01        # probability that a ray returns no echo (spray, ref
 SWARM_CMD_TIMEOUT = 1.5     # s, older commands are dropped (thrust 0), same as SWARM_CMD_TIMEOUT_MS in the firmware
 CLOCK = time.monotonic      # time source of the swarm commands (replaced by simulated time in tests)
 
+# --- PID telemetry (Nemo{i}/telemetry), same format and same switch as the firmware: Nemo{i}/telemetry_on = N
+# turns it on for N seconds (0 = off, at most 600). Used by step_test.py, described in the README. ---
+TELEMETRY_PERIOD_MS = 20
+TELEMETRY_MAX_S = 600
+
 # --no-lidar: the simulated robots have no lidar, like the real ones today. The simulator then only
 # publishes what the camera and the compass give (x_pos, y_pos, measured_orientation), and
 # virtual_lidar.py builds the scans from those positions, exactly as it does with the real camera.
@@ -165,6 +170,25 @@ class RobotPhysique:
         # Moving target (Nemo{i}/desired_pos = "x,y", camera px), as in the firmware: a move of the target
         # larger than this is a new goal and resets the controllers, a smaller one keeps them running
         self.target_jump = 30.0
+        # PID telemetry: CLOCK() at which it stops, and the terms of the last heading PID step (nan = none)
+        self.telemetry_until = 0.0
+        self.tel_ms = 0
+        self.tel = (math.nan,) * 5   # setpoint, error, p, i, d
+
+    def heading_pid(self, setpoint, err, dt):
+        """Heading PID of states 0, 1, 2 and 5: returns the normalized force, keeps each term for the telemetry."""
+        self.integral += err * dt
+        p = err * self.Kp1
+        i = self.integral * self.Ki1
+        d = (err - self.previouserror) * self.Kd1 / dt
+        self.tel = (setpoint, err, p, i, d)
+        return p + i + d
+
+    def telemetry_line(self):
+        """One line of Nemo{i}/telemetry, same fields as the firmware (see the README, "PID telemetry")."""
+        setpoint, err, p, i, d = self.tel
+        return (f"1,{self.tel_ms},{int(self.state)},{setpoint:.2f},{self.angle % 360:.2f},{err:.2f},"
+                f"{p:.4f},{i:.4f},{d:.4f},{self.M1:.1f},{self.M2:.1f},{self.M3:.1f},{self.level:.2f}")
 
     def reset_val(self):
         """Reset memory errors."""
@@ -196,14 +220,14 @@ class RobotPhysique:
             return  # Security to avoid division by zero or too small dt
 
         measured_orientation = self.angle
-        
+        self.tel_ms = int(CLOCK() * 1000)
+        self.tel = (math.nan,) * 5   # no heading PID in this step until a state computes one
+
         # State 0: Moving in a direction while maintaining the heading
         if self.state == 0:
             dir_theta = math.radians(self.desired_direction)
             headingerror = (self.desired_orientation - measured_orientation + 180) % 360 - 180
-            self.integral += headingerror * dt
-
-            pid_cap = headingerror * self.Kp1 + self.integral * self.Ki1 + (headingerror - self.previouserror) * self.Kd1 / dt
+            pid_cap = self.heading_pid(self.desired_orientation, headingerror, dt)
             
             F1 = 2 * math.cos(dir_theta) / math.sqrt(3) + pid_cap
             F2 = -(math.cos(dir_theta) + math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3) + pid_cap
@@ -222,9 +246,7 @@ class RobotPhysique:
         # State 1: Pure rotation control
         elif self.state == 1:
             err = (self.desired_rotation - measured_orientation + 180) % 360 - 180
-            self.integral += err * dt
-            
-            pid_rot = err * self.Kp1 + self.integral * self.Ki1 + (err - self.previouserror) * self.Kd1 / dt
+            pid_rot = self.heading_pid(self.desired_rotation, err, dt)
 
             # Same scale as states 0 and 2: the PID output is a normalized force (±1),
             # converted to a motor command with the same 90 * sqrt(3)/2 factor
@@ -256,9 +278,7 @@ class RobotPhysique:
             self.prev_dir_error = dir_error
 
             headingerror = (self.desired_orientation - measured_orientation + 180) % 360 - 180
-            self.integral += headingerror * dt
-
-            pid_cap = headingerror * self.Kp1 + self.integral * self.Ki1 + (headingerror - self.previouserror) * self.Kd1 / dt
+            pid_cap = self.heading_pid(self.desired_orientation, headingerror, dt)
 
             F1 = 2 * math.cos(dir_theta) / math.sqrt(3) + pid_cap
             F2 = -(math.cos(dir_theta) + math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3) + pid_cap
@@ -293,8 +313,7 @@ class RobotPhysique:
 
             # Hold the heading set by the dashboard (Cap), like in state 0
             headingerror = (self.desired_orientation - measured_orientation + 180) % 360 - 180
-            self.integral += headingerror * dt
-            pid_cap = headingerror * self.Kp1 + self.integral * self.Ki1 + (headingerror - self.previouserror) * self.Kd1 / dt
+            pid_cap = self.heading_pid(self.desired_orientation, headingerror, dt)
             self.previouserror = headingerror
 
             # Same motor mixing as state 0, with the direction in the robot frame
@@ -620,7 +639,11 @@ def on_message(client, userdata, msg):
                     target_robot.desired_x_pos, target_robot.desired_y_pos = x, y
                     return
                 val = float(payload)
-                
+
+                if param == "telemetry_on":   # seconds, as in the firmware
+                    target_robot.telemetry_until = CLOCK() + max(0.0, min(TELEMETRY_MAX_S, val))
+                    return
+
                 if hasattr(target_robot, param):
                     if param == "level":
                         target_robot.level = val / 100.0
@@ -659,6 +682,7 @@ def main():
         print(f"MQTT connection error: {e}. Simulator will run offline.")
 
     last_pub_time = 0
+    last_tel_time = 0
     running = True
     
     # Create clickable zones (buttons) for each robot at the top left, wrapping when the row is full
@@ -712,6 +736,14 @@ def main():
         handle_walls(robots)  # last, so nothing (collision, hand) can leave a robot inside a wall
 
         current_time = pygame.time.get_ticks()
+
+        # PID telemetry, only for the robots that were asked for it (Nemo{i}/telemetry_on)
+        if current_time - last_tel_time >= TELEMETRY_PERIOD_MS:
+            now = CLOCK()
+            for r_id, r in robots.items():
+                if r.is_active and now < r.telemetry_until:
+                    client.publish(f"Nemo{r_id}/telemetry", r.telemetry_line())
+            last_tel_time = current_time
 
         # Lidar scans at LIDAR_RATE_HZ, published on Nemo{i}/scan (unless --no-lidar)
         if SIM_LIDAR and current_time - last_scan_time >= 1000 / LIDAR_RATE_HZ:
