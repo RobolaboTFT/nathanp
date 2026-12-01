@@ -428,7 +428,7 @@ cd system
 
 Each test is saved in `system/pid_tests/<date>_<robot>_<gains>/`: `data.csv` (one row per telemetry line), `meta.json` (settings and metrics) and `response.png` (heading and setpoint, the P, I and D terms, the three motor commands). The metrics are the rise time (10 → 90 %), the overshoot, the settling time (±5 % of the step, at least ±2°), the steady-state error over the last second, the IAE (integral of the absolute error, one number to rank gains), the share of time with a motor at `max_cmd`, and the number of lost messages. Angles are unwrapped, so a step across north (350° → 80°) is measured correctly.
 
-Good practice: same water, same battery level and same starting conditions for the tests you compare, and at least 3 tests per set of gains, because the compass is noisy. Run it on a robot that no other program (formation, swarm node) is driving, with the dashboard open to press STOP. It also works with the simulator (`--robot 1` with `simulation.py` running), but the simulated PID has no anti-windup, no derivative filter and no ESC protection, so its responses are only indicative.
+Good practice: same water, same battery level and same starting conditions for the tests you compare, and at least 3 tests per set of gains, because the compass is noisy. Run it on a robot that no other program (formation, swarm node) is driving, with the dashboard open to press STOP. It also works with the simulator (`--robot 1` with `simulation.py` running). The simulator runs the same controller as the firmware (anti-windup, derivative filter, ESC protection), but its water and thrusters are only approximate, so its responses show the trends, not the gains to flash.
 
 ### 7.9 Safety rules shared by all the PIDs
 
@@ -534,7 +534,8 @@ The handshake uses `Swarm/Hello` (robot → dashboard, payload = MAC) and `Init/
 
 `simulation.py` simulates every robot listed in `config.json` in a 960×540 pool, with a wall in the middle that has an opening.
 
-- It uses the same control code as the firmware. `RobotPhysique.update_PID()` copies the robot's loops and motor mixing. `update_physics()` adds mass, inertia, and linear and angular water drag. It also handles collisions between robots and with the walls.
+- It uses the same control code as the firmware. `RobotPhysique.update_PID()` copies the robot's loops and motor mixing: heading PID with anti-windup, filtered derivative and no derivative kick after a reset, position loop run once per camera position (every 50 ms) in camera units, and ESC protection (amplitude limit, deadband, reversal guard, slew rate) in every state, STOP included. The firmware settings `max_cmd`, `slew_rate`, `deadband`, `reverse_pause_ms`, `i_term_max`, `d_filter`, `min_move`, `pos_timeout_ms` and `target_jump` are accepted on the same topics, with the same defaults and bounds, and the gains start at the firmware's values. `update_physics()` adds mass, inertia, and linear and angular water drag. It also handles collisions between robots and with the walls.
+- What it does not copy: the camera outlier filter and re-lock (the simulated positions are exact), the 1 s MQTT watchdog, and the compass calibration (state 4).
 - It replaces the camera: it publishes `x_pos` / `y_pos` in the 640×360 frame. Run the dashboard with `--sim` so the two do not conflict.
 - It simulates a 2D lidar on each robot (360 rays, 10 Hz, 1 px of noise, 1 % of missing echoes) and publishes the scans on `scan`. In state 5 it applies `swarm_cmd` exactly like the firmware, with the same timeout.
 - With `--no-lidar` it has no lidar, like the real robots today: the virtual lidar builds the scans from its positions (`python main.py --sim --virtual-lidar` starts both).

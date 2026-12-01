@@ -68,6 +68,47 @@ CLOCK = time.monotonic      # time source of the swarm commands (replaced by sim
 TELEMETRY_PERIOD_MS = 20
 TELEMETRY_MAX_S = 600
 
+# --- Firmware settings tunable over MQTT (Nemo{i}/<name>), with the firmware's defaults and bounds.
+# ESC protection (amplitude limit, deadband, reversal guard, slew rate), PID safety (anti-windup,
+# derivative filter) and position loop (direction of travel, position timeout, target jump). ---
+FIRMWARE_PARAMS = {             # name: (default, min, max)
+    "max_cmd":          (70.0,   0.0,   90.0),    # max |command - 90|
+    "slew_rate":        (200.0,  10.0,  2000.0),  # command units per second
+    "deadband":         (3.0,    0.0,   20.0),    # |command - 90| below this -> 90
+    "reverse_pause_ms": (200.0,  0.0,   2000.0),  # time at neutral before a thruster reverses
+    "i_term_max":       (0.5,    0.0,   2.0),     # max |Ki1 * integral| (normalized force)
+    "d_filter":         (0.2,    0.01,  1.0),     # low-pass on the heading derivative (smaller = smoother)
+    "min_move":         (2.0,    0.0,   50.0),    # camera px between two measures of the direction of travel
+    "pos_timeout_ms":   (1000.0, 100.0, 10000.0), # no position for this long -> stop translating
+    "target_jump":      (30.0,   0.0,   640.0),   # camera px, a larger move of the target is a new goal
+}
+NEUTRAL = 90.0
+CAMERA_PERIOD = 0.05            # s, the simulated camera gives a position every 50 ms (the x_pos / y_pos rate)
+
+
+def wrap180(a):
+    return (a + 180.0) % 360.0 - 180.0
+
+
+def wrap_pi(a):
+    return (a + math.pi) % (2 * math.pi) - math.pi
+
+
+def clamp(v, lo, hi):
+    return max(lo, min(hi, v))
+
+
+def clamp_integral(integ, ki, max_term):
+    """Anti-windup: bound the integral so that |ki * integral| <= max_term (clampIntegral in the firmware)."""
+    if ki == 0:
+        return 0.0
+    lim = max_term / abs(ki)
+    return clamp(integ, -lim, lim)
+
+
+def sign3(v, eps):
+    return (v > eps) - (v < -eps)
+
 # --no-lidar: the simulated robots have no lidar, like the real ones today. The simulator then only
 # publishes what the camera and the compass give (x_pos, y_pos, measured_orientation), and
 # virtual_lidar.py builds the scans from those positions, exactly as it does with the real camera.
@@ -145,20 +186,37 @@ class RobotPhysique:
         self.desired_x_pos = start_x
         self.desired_y_pos = start_y
         
-        # --- PID  ---
-        self.Kp1, self.Ki1, self.Kd1 = 0.0, 0.0, 0.0
+        # --- PID: same gains at boot as the firmware (the dashboard sends its own) ---
+        self.Kp1, self.Ki1, self.Kd1 = 0.03, 0.01, 0.01
         self.Kp2, self.Ki2, self.Kd2 = 0.0, 0.0, 0.0
         self.Kp3, self.Kd3 = 0.0, 0.0
-        
+
+        # Firmware settings tunable over MQTT (FIRMWARE_PARAMS), target_jump included
+        for name, (default, _, _) in FIRMWARE_PARAMS.items():
+            setattr(self, name, default)
+
         self.integral = 0.0
         self.previouserror = 0.0
+        self.pid_fresh = True      # right after reset_val(): no derivative on the first step (no derivative kick)
+        self.d_heading_filt = 0.0
         self.integral2 = 0.0
         self.prev_dir_error = 0.0
         self.previous_position_error = 0.0
-        
-        self.prex = -1.0
+
+        # Position loop (state 2), run once per camera position like updatePositionLoop()
+        self.sim_time = 0.0        # s, advanced by update_PID: drives the camera, the ESC guard and the timeouts
+        self.last_pos_time = -1e9
+        self.next_camera_time = 0.0   # the simulated camera gives a position every CAMERA_PERIOD
+        self.pos_fresh = True
+        self.outer_ready = False
+        self.dir_theta = 0.0
+        self.speedadjust = 0.0
+        self.prex = -1.0           # anchor of the direction-of-travel measurement (-1 = none)
         self.prey = -1.0
         self.computed_direction = 0.0
+
+        # ESC protection, one channel per thruster: [command sent, last direction, sim_time back at neutral]
+        self.esc = [[NEUTRAL, 0, 0.0] for _ in range(3)]
 
         # --- Lidar: latest scan (px, None = no echo), ray k points at heading + k * 360/LIDAR_RAYS degrees ---
         self.scan = None
@@ -168,20 +226,28 @@ class RobotPhysique:
         # Last command of the swarm node (Nemo{i}/swarm_cmd): direction in degrees in the robot frame, thrust 0..1
         self.swarm_cmd = None  # (direction_deg, thrust, CLOCK() at reception)
         # Moving target (Nemo{i}/desired_pos = "x,y", camera px), as in the firmware: a move of the target
-        # larger than this is a new goal and resets the controllers, a smaller one keeps them running
-        self.target_jump = 30.0
+        # larger than target_jump is a new goal and resets the controllers, a smaller one keeps them running
         # PID telemetry: CLOCK() at which it stops, and the terms of the last heading PID step (nan = none)
         self.telemetry_until = 0.0
         self.tel_ms = 0
         self.tel = (math.nan,) * 5   # setpoint, error, p, i, d
 
     def heading_pid(self, setpoint, err, dt):
-        """Heading PID of states 0, 1, 2 and 5: returns the normalized force, keeps each term for the telemetry."""
-        self.integral += err * dt
+        """Heading PID of states 0, 1, 2 and 5 (headingPid in the firmware): integral with anti-windup,
+        filtered derivative, no derivative on the first step after a reset. Returns the normalized force
+        and keeps each term for the telemetry."""
+        self.integral = clamp_integral(self.integral + err * dt, self.Ki1, self.i_term_max)
+        if self.pid_fresh:
+            self.d_heading_filt = 0.0
+        else:
+            d_raw = wrap180(err - self.previouserror) / dt
+            self.d_heading_filt += self.d_filter * (d_raw - self.d_heading_filt)
         p = err * self.Kp1
         i = self.integral * self.Ki1
-        d = (err - self.previouserror) * self.Kd1 / dt
+        d = self.d_heading_filt * self.Kd1
         self.tel = (setpoint, err, p, i, d)
+        self.previouserror = err
+        self.pid_fresh = False
         return p + i + d
 
     def telemetry_line(self):
@@ -191,11 +257,14 @@ class RobotPhysique:
                 f"{p:.4f},{i:.4f},{d:.4f},{self.M1:.1f},{self.M2:.1f},{self.M3:.1f},{self.level:.2f}")
 
     def reset_val(self):
-        """Reset memory errors."""
+        """Reset memory errors (resetval in the firmware)."""
         self.integral = 0.0
         self.integral2 = 0.0
         self.previouserror = 0.0
         self.prev_dir_error = 0.0
+        self.pid_fresh = True
+        self.pos_fresh = True
+        self.outer_ready = False   # wait for the next camera position before translating again
 
     def reset_position(self):
         """Reset the robot to its starting position in STOP mode."""
@@ -208,100 +277,137 @@ class RobotPhysique:
         self.M1 = 90.0
         self.M2 = 90.0
         self.M3 = 90.0
+        self.esc = [[NEUTRAL, 0, 0.0] for _ in range(3)]
         self.state = 3     
         self.reset_val()   # Empty the PID memory for a fresh start
         self.prex = -1.0
         self.prey = -1.0
         self.swarm_cmd = None
-    
+
+    def protect_command(self, k, target, dt):
+        """ESC protection of thruster k (protectCommand in the firmware): amplitude limit, deadband,
+        reversal guard (ramp to neutral and wait reverse_pause_ms), slew rate. Returns the command sent."""
+        ch = self.esc[k]
+        cur = ch[0] - NEUTRAL
+        cur_dir = sign3(cur, 0.5)
+
+        off = clamp(target - NEUTRAL, -self.max_cmd, self.max_cmd)          # 1. amplitude limit
+        if abs(off) < self.deadband:                                         # 2. deadband
+            off = 0.0
+        want_dir = sign3(off, 0)
+
+        if want_dir != 0 and cur_dir != 0 and want_dir != cur_dir:          # 3. reversal guard
+            off = 0.0                                  # still spinning the other way: ramp down first
+        elif (want_dir != 0 and cur_dir == 0 and ch[1] != 0 and want_dir != ch[1]
+              and (self.sim_time - ch[2]) * 1000 < self.reverse_pause_ms):
+            off = 0.0                                  # at neutral but not long enough: wait
+
+        max_step = self.slew_rate * dt                                       # 4. slew rate
+        nxt = cur + clamp(off - cur, -max_step, max_step)
+
+        next_dir = sign3(nxt, 0.5)
+        if next_dir == 0 and cur_dir != 0:
+            ch[2] = self.sim_time
+        if next_dir != 0:
+            ch[1] = next_dir
+        else:
+            nxt = 0.0
+        ch[0] = NEUTRAL + nxt
+        return ch[0]
+
+    def update_position_loop(self):
+        """Outer position loop of state 2 (updatePositionLoop in the firmware), run once per camera
+        position. Works in camera px like the firmware, so Kp3 / Kd3 / min_move mean the same thing.
+        Computes dir_theta (direction to push) and speedadjust (0..level), held by the inner loop."""
+        first = self.pos_fresh or not self.outer_ready   # no derivative on the first sample
+        dt_pos = clamp(self.sim_time - self.last_pos_time, 0.02, 1.0)
+        self.last_pos_time = self.sim_time
+
+        to_cam = FRAME_W / WIDTH                          # same scale on both axes (16:9)
+        x, y = self.x * to_cam, self.y * to_cam
+        poserrorx = self.desired_x_pos * to_cam - x
+        poserrory = self.desired_y_pos * to_cam - y
+        target_bearing = -math.atan2(poserrory, poserrorx)
+
+        # Direction of travel, measured between positions at least min_move apart
+        have_dir = False
+        if self.prex == -1:
+            self.prex, self.prey = x, y
+        else:
+            mx, my = x - self.prex, y - self.prey
+            if math.hypot(mx, my) >= self.min_move:
+                self.computed_direction = -math.atan2(my, mx)
+                self.prex, self.prey = x, y
+                have_dir = True
+
+        if have_dir:
+            dir_error = wrap_pi(target_bearing - self.computed_direction)
+            self.integral2 = clamp_integral(self.integral2 + dir_error * dt_pos, self.Ki2, math.pi / 2)
+            d_dir = 0.0 if first else wrap_pi(dir_error - self.prev_dir_error) / dt_pos
+            self.dir_theta = target_bearing + dir_error * self.Kp2 + self.integral2 * self.Ki2 + d_dir * self.Kd2
+            self.prev_dir_error = dir_error
+        elif first:
+            self.dir_theta = target_bearing   # not moving yet: head straight for the target
+        # else: barely moved, keep the previous dir_theta
+
+        distance = math.hypot(poserrorx, poserrory)
+        d_dist = 0.0 if first else (distance - self.previous_position_error) / dt_pos
+        s = d_dist * self.Kd3 + distance * self.Kp3
+        speedadjust = self.level * s if s < 1 else self.level
+        self.speedadjust = clamp(speedadjust, 0.0, self.level)   # never a full reversal of every motor
+        self.previous_position_error = distance
+
+        self.pos_fresh = False
+        self.outer_ready = True
+
+    def set_motors(self, dir_theta, thrust, pid, scale):
+        """Mixing of states 0, 2 and 5: translation towards dir_theta (robot frame) + rotation pid."""
+        c, s = math.cos(dir_theta), math.sin(dir_theta)
+        F1 = thrust * 2 * c / math.sqrt(3) + pid
+        F2 = -thrust * (c + math.sqrt(3) * s) / math.sqrt(3) + pid
+        F3 = -thrust * (c - math.sqrt(3) * s) / math.sqrt(3) + pid
+        k = 90 * math.sqrt(3) / 2 * scale
+        self.M1, self.M2, self.M3 = 90 + F1 * k, 90 + F2 * k, 90 + F3 * k
+
     def update_PID(self, dt):
-        """Exact PID control loop in arduino"""
+        """Control loop of the firmware (loop() and updatePositionLoop() in the .ino file)"""
         if dt < 0.01:
             return  # Security to avoid division by zero or too small dt
+        self.sim_time += dt
 
         measured_orientation = self.angle
         self.tel_ms = int(CLOCK() * 1000)
         self.tel = (math.nan,) * 5   # no heading PID in this step until a state computes one
 
+        # New camera position? -> run the outer position loop once (state 2 only)
+        if self.sim_time >= self.next_camera_time - 1e-9:
+            self.next_camera_time = max(self.next_camera_time + CAMERA_PERIOD, self.sim_time)
+            if self.state == 2:
+                self.update_position_loop()
+
         # State 0: Moving in a direction while maintaining the heading
         if self.state == 0:
-            dir_theta = math.radians(self.desired_direction)
-            headingerror = (self.desired_orientation - measured_orientation + 180) % 360 - 180
-            pid_cap = self.heading_pid(self.desired_orientation, headingerror, dt)
-            
-            F1 = 2 * math.cos(dir_theta) / math.sqrt(3) + pid_cap
-            F2 = -(math.cos(dir_theta) + math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3) + pid_cap
-            F3 = -(math.cos(dir_theta) - math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3) + pid_cap
-
-            self.M1 = 90 + F1 * 90 * math.sqrt(3) / 2
-            self.M2 = 90 + F2 * 90 * math.sqrt(3) / 2
-            self.M3 = 90 + F3 * 90 * math.sqrt(3) / 2
-
-            self.M1 = (self.M1 - 90) * self.level + 90
-            self.M2 = (self.M2 - 90) * self.level + 90
-            self.M3 = (self.M3 - 90) * self.level + 90
-            
-            self.previouserror = headingerror
+            err = wrap180(self.desired_orientation - measured_orientation)
+            pid = self.heading_pid(self.desired_orientation, err, dt)
+            self.set_motors(math.radians(self.desired_direction), 1.0, pid, self.level)
 
         # State 1: Pure rotation control
         elif self.state == 1:
-            err = (self.desired_rotation - measured_orientation + 180) % 360 - 180
-            pid_rot = self.heading_pid(self.desired_rotation, err, dt)
-
+            err = wrap180(self.desired_rotation - measured_orientation)
+            pid = self.heading_pid(self.desired_rotation, err, dt)
             # Same scale as states 0 and 2: the PID output is a normalized force (±1),
             # converted to a motor command with the same 90 * sqrt(3)/2 factor
-            self.M1 = 90 + pid_rot * 90 * math.sqrt(3) / 2
-            self.M2 = self.M1
-            self.M3 = self.M1
+            self.M1 = self.M2 = self.M3 = 90 + pid * 90 * math.sqrt(3) / 2 * self.level
 
-            self.M1 = (self.M1 - 90) * self.level + 90
-            self.M2 = (self.M2 - 90) * self.level + 90
-            self.M3 = (self.M3 - 90) * self.level + 90
-            
-            self.previouserror = err
-
-        # State 2: Position control
-        elif self.state == 2 and self.prex != -1:
-            poserrorx = self.desired_x_pos - self.x
-            poserrory = self.desired_y_pos - self.y
-            
-            self.computed_direction = -math.atan2(self.y - self.prey, self.x - self.prex)
-            if self.computed_direction > math.pi: 
-                self.computed_direction -= 2 * math.pi
-
-            dir_error = -math.atan2(poserrory, poserrorx) - self.computed_direction
-            if dir_error > math.pi: dir_error -= 2 * math.pi
-            if dir_error < -math.pi: dir_error += 2 * math.pi
-
-            self.integral2 += dir_error * dt
-            dir_theta = -math.atan2(poserrory, poserrorx) + dir_error * self.Kp2 + self.integral2 * self.Ki2 + (dir_error - self.prev_dir_error) * self.Kd2 / dt
-            self.prev_dir_error = dir_error
-
-            headingerror = (self.desired_orientation - measured_orientation + 180) % 360 - 180
-            pid_cap = self.heading_pid(self.desired_orientation, headingerror, dt)
-
-            F1 = 2 * math.cos(dir_theta) / math.sqrt(3) + pid_cap
-            F2 = -(math.cos(dir_theta) + math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3) + pid_cap
-            F3 = -(math.cos(dir_theta) - math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3) + pid_cap
-
-            self.M1 = 90 + F1 * 90 * math.sqrt(3) / 2
-            self.M2 = 90 + F2 * 90 * math.sqrt(3) / 2
-            self.M3 = 90 + F3 * 90 * math.sqrt(3) / 2
-
-            distance = math.sqrt(poserrorx**2 + poserrory**2)
-            speedadjust = self.level
-            
-            # Slow down when approaching the target with another PID loop on the distance
-            deriv_dist = (distance - self.previous_position_error) / dt
-            if (deriv_dist * self.Kd3 + distance * self.Kp3) < 1:
-                speedadjust = self.level * (deriv_dist * self.Kd3 + distance * self.Kp3)
-
-            self.M1 = (self.M1 - 90) * speedadjust + 90
-            self.M2 = (self.M2 - 90) * speedadjust + 90
-            self.M3 = (self.M3 - 90) * speedadjust + 90
-            
-            self.previouserror = headingerror
-            self.previous_position_error = distance
+        # State 2: Position control. Inner loop: heading hold at every step, with the last
+        # dir_theta / speedadjust of the outer loop; no (recent) position -> no translation.
+        elif self.state == 2:
+            if not self.outer_ready or (self.sim_time - self.last_pos_time) * 1000 > self.pos_timeout_ms:
+                self.speedadjust = 0.0
+                self.outer_ready = False
+            err = wrap180(self.desired_orientation - measured_orientation)
+            pid = self.heading_pid(self.desired_orientation, err, dt)
+            self.set_motors(self.dir_theta, 1.0, pid, self.speedadjust)
 
         # State 5: Swarm. Same as the firmware: applies the last command of the swarm node
         # (swarm_node.py, which only sees the scans and the compass), thrust 0 if it is too old.
@@ -310,38 +416,21 @@ class RobotPhysique:
                 dir_theta, thrust = 0.0, 0.0
             else:
                 dir_theta, thrust = math.radians(self.swarm_cmd[0]), self.swarm_cmd[1]
-
             # Hold the heading set by the dashboard (Cap), like in state 0
-            headingerror = (self.desired_orientation - measured_orientation + 180) % 360 - 180
-            pid_cap = self.heading_pid(self.desired_orientation, headingerror, dt)
-            self.previouserror = headingerror
+            err = wrap180(self.desired_orientation - measured_orientation)
+            pid = self.heading_pid(self.desired_orientation, err, dt)
+            self.set_motors(dir_theta, thrust, pid, self.level)
 
-            # Same motor mixing as state 0, with the direction in the robot frame
-            F1 = (2 * math.cos(dir_theta) / math.sqrt(3)) * thrust + pid_cap
-            F2 = (-(math.cos(dir_theta) + math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3)) * thrust + pid_cap
-            F3 = (-(math.cos(dir_theta) - math.sqrt(3) * math.sin(dir_theta)) / math.sqrt(3)) * thrust + pid_cap
-            self.M1 = 90 + F1 * 90 * math.sqrt(3) / 2 * self.level
-            self.M2 = 90 + F2 * 90 * math.sqrt(3) / 2 * self.level
-            self.M3 = 90 + F3 * 90 * math.sqrt(3) / 2 * self.level
-
-        # State 3: Stop
-        elif self.state == 3:
-            self.M1 = 90.0
-            self.M2 = 90.0
-            self.M3 = 90.0
-
-        # Unknown state: stop, like the firmware (never keep the last command)
-        elif self.state not in (0, 1, 2):
+        # State 3: Stop. Unknown state: stop too, like the firmware (never keep the last command)
+        else:
             self.M1 = self.M2 = self.M3 = 90.0
 
-        # Motor commands are limited to [0,180]
-        self.M1 = max(0.0, min(180.0, self.M1))
-        self.M2 = max(0.0, min(180.0, self.M2))
-        self.M3 = max(0.0, min(180.0, self.M3))
-
-        self.prex = self.x
-        self.prey = self.y
-        
+        # ESC protection in every state, STOP included (ramped stop). M1..M3 then hold the command
+        # really sent, as on the robot, so the dashboard and the telemetry show the true output.
+        dt_out = min(dt, 0.05)   # same bound as the firmware
+        self.M1 = self.protect_command(0, self.M1, dt_out)
+        self.M2 = self.protect_command(1, self.M2, dt_out)
+        self.M3 = self.protect_command(2, self.M3, dt_out)
 
     def update_physics(self,dt):
         """Physics"""
@@ -646,7 +735,10 @@ def on_message(client, userdata, msg):
 
                 if hasattr(target_robot, param):
                     if param == "level":
-                        target_robot.level = val / 100.0
+                        target_robot.level = clamp(val / 100.0, 0.0, 1.0)
+                    elif param in FIRMWARE_PARAMS:   # bounded like the firmware
+                        _, lo, hi = FIRMWARE_PARAMS[param]
+                        setattr(target_robot, param, clamp(val, lo, hi))
                     # --- TARGET COORDINATES SCALE CORRECTION ---
                     elif param == "desired_x_pos":
                         target_robot.desired_x_pos = val * (WIDTH / FRAME_W)

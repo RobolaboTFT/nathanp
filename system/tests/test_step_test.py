@@ -139,15 +139,16 @@ class SimulatorTelemetryTest(unittest.TestCase):
         self.assertLessEqual(self.robot.telemetry_until, sim.CLOCK())
 
     def test_line_matches_the_pid(self):
-        for name, value in (("Kp1", "0.03"), ("Ki1", "0.01"), ("Kd1", "0"), ("level", "40"),
-                            ("desired_rotation", str((self.robot.angle + 90) % 360)), ("state", "1")):
+        for name, value in (("Kp1", "0.03"), ("Ki1", "0"), ("Kd1", "0"), ("level", "40"),
+                            ("desired_rotation", str((self.robot.angle + 10) % 360)), ("state", "1")):
             send(self.r_id, name, value)
-        self.robot.update_PID(0.02)
+        for _ in range(10):                       # the slew rate needs a few steps to reach the command
+            self.robot.update_PID(0.02)
         r = st.parse_line(self.robot.telemetry_line())
         self.assertIsNotNone(r)
         self.assertEqual(r["state"], 1)
-        self.assertAlmostEqual(r["error"], 90, delta=0.01)
-        self.assertAlmostEqual(r["p"], 0.03 * 90, places=3)
+        self.assertAlmostEqual(r["error"], 10, delta=0.01)
+        self.assertAlmostEqual(r["p"], 0.03 * 10, places=3)
         self.assertAlmostEqual(r["p"] + r["i"] + r["d"], (self.robot.M1 - 90) / (90 * math.sqrt(3) / 2) / 0.4,
                                delta=1e-3)
 
