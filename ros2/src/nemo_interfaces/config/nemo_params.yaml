@@ -1,0 +1,38 @@
+# Control parameters of the Nemo fleet: ONE source for the real robots and the simulator.
+#  - nemo_adapter reads this file and sends these values to each ESP32 when it starts.
+#  - The simulator's PID replica must read the same file, so both sides stay identical.
+# Standard ROS 2 parameter file: "/**" applies to every robot, "/nemoN/**" overrides it for one.
+#
+# Facts from the firmware (Aetherius/system/MQTT_Async_Nemo_Protected), not settable here:
+#  - control loop: 100 Hz (runs when dt >= 0.01 s)
+#  - motor command: ESC servo angle 0..180, 90 = neutral
+#  - mixing (swarm state): Mi = 90 + Fi * 90 * sqrt(3)/2, then (Mi - 90) * level + 90
+
+/**:
+  ros__parameters:
+    # Heading PID (firmware topics Kp1, Ki1, Kd1)
+    kp1: 0.01
+    ki1: 0.0
+    kd1: 0.0
+    i_term_max: 0.5        # max integral contribution, force units
+    d_filter: 0.2          # low-pass on the derivative, 0..1 (smaller = smoother)
+    # Motor power and ESC protection
+    level: 30.0            # motor power, 0..100
+    max_cmd: 70.0          # max offset from neutral 90, 0..90
+    slew_rate: 200.0       # max change of a motor command, units per second
+    deadband: 3.0          # |offset| below this is treated as neutral
+    reverse_pause_ms: 200.0  # dwell time at neutral before reversing a motor
+    # Orientation
+    heading_sign: 1.0      # +1 or -1: compass direction relative to counterclockwise
+    thrust_offset_deg: 0.0 # mounting correction of the thrust direction, real robots only
+
+# Real-robot corrections (ignored when the adapter runs against simulation.py: sim = true)
+/nemo3/**:
+  ros__parameters:
+    thrust_offset_deg: -10.0
+/nemo4/**:
+  ros__parameters:
+    thrust_offset_deg: -27.0
+/nemo5/**:
+  ros__parameters:
+    thrust_offset_deg: -23.0
