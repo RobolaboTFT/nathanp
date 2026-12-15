@@ -77,7 +77,11 @@ float poserrorx = 0, poserrory = 0, previous_position_error = 0;
 float distance = 0, speedadjust = 0, integral2 = 0, prev_dir_error = 0;
 
 static unsigned long lastPub = 0;
-volatile unsigned long last_mqtt_rx = 0; // written from the MQTT task, read in loop()
+// Watchdog: time of the last message from a controller (dashboard, swarm node, ROS 2 adapter), written
+// from the MQTT task, read in loop(). Only commands the firmware handles, and <name>/heartbeat (sent by
+// the dashboard 4 times per second), count: the robot also receives its own telemetry back (it subscribes
+// to <name>/#) and the scans of the virtual lidar, which must not keep it alive when the controller is gone.
+volatile unsigned long last_mqtt_rx = 0;
 
 AsyncMqttClient mqttClient;
 Ticker wifiReconnectTimer;
@@ -385,8 +389,6 @@ void finishCalibration() {
 
 void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties properties,
                    size_t len, size_t index, size_t total) {
-  last_mqtt_rx = millis(); 
-
   String message = "";
   for (size_t i = 0; i < len; i++) {
     message += (char)payload[i];
@@ -407,6 +409,7 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
       x_scale = message.substring(comma3 + 1, comma4).toFloat();
       y_scale = message.substring(comma4 + 1).toFloat();
 
+      last_mqtt_rx = millis();
       Serial.println("--- SWARM INITIALIZED ---");
       Serial.println("Identity: " + robotName);
       
@@ -422,6 +425,7 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
 
   // Swarm command from the swarm node: "direction_deg,thrust" (two values, so not a single float)
   if (String(topic) == robotName + "/swarm_cmd") {
+    last_mqtt_rx = millis();
     int comma = message.indexOf(',');
     if (comma > 0) {
       float dir = message.substring(0, comma).toFloat();
@@ -435,6 +439,7 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
 
   // Moving position target: "x,y" (see TARGET_JUMP)
   if (String(topic) == robotName + "/desired_pos") {
+    last_mqtt_rx = millis();
     int comma = message.indexOf(',');
     if (comma > 0) {
       float tx = message.substring(0, comma).toFloat();
@@ -452,8 +457,10 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
 
   // Process standard telemetry commands
   data = message.toFloat();
+  bool from_controller = true;   // false for a topic we do not handle (own telemetry echo, scans...)
 
-  if (String(topic) == robotName + "/Kp1") { resetval(); Kp1 = data; }
+  if (String(topic) == robotName + "/heartbeat") { /* keep-alive of the dashboard, nothing else */ }
+  else if (String(topic) == robotName + "/Kp1") { resetval(); Kp1 = data; }
   else if (String(topic) == robotName + "/Kp2") { resetval(); Kp2 = data; }
   else if (String(topic) == robotName + "/Kp3") { resetval(); Kp3 = data; }
   else if (String(topic) == robotName + "/Ki1") { resetval(); Ki1 = data; }
@@ -507,6 +514,9 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
     telemetry_until = millis() + (unsigned long)(seconds * 1000);
     telemetry_on = seconds > 0;
   }
+  else { from_controller = false; }
+
+  if (from_controller) last_mqtt_rx = millis();
 }
 
 void connectToMqtt() {

@@ -280,7 +280,7 @@ Angles: the compass heading is in degrees, 0–360. `computed_direction` is in r
 
 These protections exist because the hardware was damaged before. Do not remove them without a good reason.
 
-- MQTT watchdog: no message for 1 s → STOP.
+- MQTT watchdog: no command for 1 s → STOP. Only the topics the firmware handles count, plus `heartbeat`, which the dashboard sends every 250 ms. The robot's own telemetry (it receives it back, since it subscribes to `<Name>/#`) and the lidar scans do not, so closing or freezing the dashboard stops the robots.
 - ESC protection on every command: a maximum amplitude (`max_cmd`, default 70), a deadband near neutral (`deadband`, default 3), a reversal guard (ramp down to neutral and wait `reverse_pause_ms`, default 200 ms, before changing direction), and a slew-rate limit (`slew_rate`, default 200 units/s).
 - Outlier rejection on camera positions: a jump larger than `jump_margin` + `max_speed` × time since the last position (defaults 15 units and 150 units/s) is ignored. After `relock_count` rejections in a row (default 5), the robot accepts the new position, for example when someone moved it by hand. The counter is published on `pos_rejected`.
 - Camera loss: no new position for `pos_timeout_ms` (default 1000 ms) → the robot stops translating.
@@ -467,6 +467,7 @@ All robot topics have the form `<Name>/<param>`, for example `Nemo3/Kp1`. Every 
 | `swarm_cmd`                       | Sent by the swarm node, 20 times per second in state 5: `"direction_deg,thrust"`, direction in the robot frame (0 = heading, counterclockwise), thrust 0–1 |
 | `swarm_cmd_timeout_ms`            | Age after which a swarm command is dropped (100–5000 ms, default 1500)                   |
 | `telemetry_on`                    | Seconds of [PID telemetry](#pid-telemetry-on-request), 0–600 (0 = off). Off at boot      |
+| `heartbeat`                       | Sent by the dashboard every 250 ms. Only keeps the 1 s watchdog alive                    |
 
 #### Dashboard → swarm node and virtual lidar
 
@@ -549,7 +550,7 @@ The simulator copies the firmware by hand. If you change the control code in the
 
 In every mode above, the robots are blind: the camera gives each one its absolute position. The lidar swarm is a step toward robots that see for themselves. Each robot gets a 2D lidar (a spinning distance sensor, for example an LDROBOT LD06), and coordinates with its neighbours using only its scan and its compass, **never its absolute position**. Most swarm tasks do not need one: avoiding collisions, staying together, spreading out or travelling as a group are all relative to the neighbours and the walls.
 
-The robots have no lidar yet. Until they do, the **virtual lidar** builds each robot's scan from the camera positions, so the swarm can already be tested in the pool. The full description, with the equations and the measurements, is section 5 of `Documentation/test.tex`.
+The robots have no lidar yet. Until they do, the **virtual lidar** builds each robot's scan from the camera positions, so the swarm can already be tested in the pool. The full description, with the equations and the measurements, is section 8 of `Documentation/nemo_documentation.tex`.
 
 ### 10.1 How it works
 

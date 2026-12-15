@@ -511,6 +511,18 @@ class SwarmOrchestrator:
             self.ui.update_video_frame(frame)
         self.root.after(10, self._video_display_loop)
 
+    # Keep-alive of the robots' watchdog: a robot that hears no command for 1 s stops (firmware). The camera
+    # positions are not enough (none while a robot is not seen, e.g. in DIRECTION mode), so the dashboard
+    # also sends Nemo{i}/heartbeat. It runs in the Tkinter loop: if the interface hangs, the robots stop.
+    HEARTBEAT_PERIOD_MS = 250
+
+    def _heartbeat_loop(self):
+        if self._shut_down:
+            return
+        for robot_id in self.swarm_states:
+            self.mqtt.publish(f"Nemo{robot_id}/heartbeat", 1)
+        self.root.after(self.HEARTBEAT_PERIOD_MS, self._heartbeat_loop)
+
     def _helpers_loop(self):
         """Every second: shows which helper programs are running, and warns once when one stops."""
         status = self.helpers.status()
@@ -537,6 +549,7 @@ class SwarmOrchestrator:
         self._helpers_loop()
         self._media_loop()
         self._formation_loop()
+        self._heartbeat_loop()
 
         # Connect to the broker right away (the Connect button stays, to change broker)
         self.ui.show_status(f"Connecting to {self.mqtt.broker_ip}:{self.mqtt.broker_port}...")
