@@ -170,7 +170,7 @@ All devices must be on the same Wi-Fi network: the computer running the broker a
 ### 4.4 Flash the robots
 
 1. Install the [Arduino IDE](https://www.arduino.cc/en/software) and the ESP32 board package (Espressif).
-2. Install the libraries: `AsyncMqttClient` (and its dependency `AsyncTCP`), `ESP32Servo`, `LSM303` (Pololu). `WiFi`, `Wire`, `Ticker` and `ArduinoOTA` come with the ESP32 package.
+2. Install the libraries: `AsyncMqttClient` (and its dependency `AsyncTCP`) and `LSM303` (Pololu). The firmware drives the ESCs with the ESP32's own PWM (LEDC, ESP32 package 2.0.x), not with `ESP32Servo` (see [6.4](#64-esc-trim-centring-each-esc)). `WiFi`, `Wire`, `Ticker` and `ArduinoOTA` come with the ESP32 package.
 3. In `system/MQTT_Async_Nemo_Protected/`, copy `secrets.example.h` to `secrets.h` and fill in `ssid`, `password` and `mqtt_server` (the computer's IP).
 4. Open `MQTT_Async_Nemo_Protected.ino`, select your ESP32 board and port, and upload.
 
@@ -185,13 +185,14 @@ Wiring used by the firmware: ESCs on GPIO 25, 26, 32; compass on I²C SDA 21 / S
   "network": { "broker_ip": "localhost", "broker_port": 1883 },
   "frame": { "width": 640, "height": 360 },
   "robots": {
-    "EC:E3:34:79:A9:6C": { "id": "Nemo3", "calib": [-1359, 228, 3860, 3655] }
+    "EC:E3:34:79:A9:6C": { "id": "Nemo3", "calib": [-1359, 228, 3860, 3655], "trim": [0, 8, -5] }
   }
 }
 ```
 
-- `robots`: one line per robot, in the form MAC address → `id` and `calib`. To find a board's MAC address, power it on with the dashboard running: an unknown robot is logged as `Unknown robot connection attempt (MAC: ...)`. You can also read it in the Arduino serial monitor.
+- `robots`: one line per robot, in the form MAC address → `id`, `calib` and `trim`. To find a board's MAC address, power it on with the dashboard running: an unknown robot is logged as `Unknown robot connection attempt (MAC: ...)`. You can also read it in the Arduino serial monitor.
 - `calib`: compass calibration `[x_offset, y_offset, x_scale, y_scale]`. You do not need to compute it by hand: use **Calibrate compass** in the dashboard (see [5](#5-using-the-dashboard)). The result is saved in this file automatically, and the previous version is kept as `config.json.bak`.
+- `trim` (optional, default `[0, 0, 0]`): ESC trims in µs, one per motor `[M1, M2, M3]`, so that each motor really stops at STOP. How to measure them: [6.4](#64-esc-trim-centring-each-esc).
 - `network`: the dashboard and the simulator both read it. The dashboard runs on the same machine as the broker, so `localhost` is fine. You can also add `"snapshot_port"` (default 8080).
 - `frame`: do not change it (see [6.2](#62-the-shared-coordinate-frame)).
 - `swarm` and `virtual_lidar`: settings of the lidar swarm, all optional (see [10.5](#105-settings)):
@@ -263,9 +264,9 @@ sequenceDiagram
     R->>B: Swarm/Hello  "EC:E3:34:79:A9:6C"
     B->>D: Swarm/Hello
     D->>D: look up MAC in config.json
-    D->>B: Init/EC:E3:34:79:A9:6C  "Nemo3,-1359,228,3860,3655"
+    D->>B: Init/EC:E3:34:79:A9:6C  "Nemo3,-1359,228,3860,3655,0,8,-5"
     B->>R: Init/<MAC>
-    R->>R: name = Nemo3, apply calibration, subscribe to Nemo3/#
+    R->>R: name = Nemo3, apply calibration and ESC trims, subscribe to Nemo3/#
 ```
 
 ### 6.2 The shared coordinate frame
@@ -289,6 +290,56 @@ These protections exist because the hardware was damaged before. Do not remove t
 - Swarm commands (state 5): a `swarm_cmd` older than `swarm_cmd_timeout_ms` (default 1500 ms) → zero thrust, the heading hold keeps running.
 
 All these parameters can be changed live by publishing on `<Name>/<param>` (see [8](#8-mqtt-reference)), without reflashing. In the dashboard, open **▸ Safety** under the PID panel, pick the parameter in the list, type its value and press OK ("Apply settings to all robots" sends it to every robot). Out-of-range values are refused there. Without the dashboard, send the message by hand, for example `mosquitto_pub -h <broker> -t Nemo1/deadband -m 5`. The firmware clamps each value to a safe range. Values are not saved: the robot returns to the defaults at every reboot, so change the default in the `.ino` file to keep a setting. Neutral (90) is fixed, because the control code writes it as a literal in many places.
+
+### 6.4 ESC trim: centring each ESC
+
+#### The problem
+
+The robots were rebuilt with new ESCs: Aneegfpv bidirectional 40A. It is "plug and play" (no throttle calibration): 1500 µs is neutral, 1500–2000 µs forward, 1500–1000 µs reverse. With these ESCs, the motors did not stop cleanly at STOP (state 3). They moved a little, in jerks ("coughing"): sometimes one motor right after power-up, more often all of them after the robot had turned. The same firmware worked with the old ESCs.
+
+There were two causes:
+
+1. **The firmware did not send 1500 µs.** The old firmware used `ESP32Servo`, which drives the pin with a 10-bit timer at 50 Hz, so the pulse can only change in steps of 20000 / 1024 ≈ 19.5 µs, rounded down. `write(90)` therefore sent **1484 µs**, not 1500. The old ESCs ignored 16 µs. The new ones do not.
+2. **Each new ESC has its own neutral.** Around neutral, every ESC has a deadband where the motor does not move. On the new ESCs it is narrow (about 44 µs) and not centred on 1500 µs: its middle lies between 1499 and 1519 µs depending on the ESC. With some ESCs, 1500 µs is only a few µs from the edge of the deadband. The ESC probably reacts to smaller commands right after a run than when it has just armed, which would explain why the motor coughs at STOP but not at power-up. The seller's own advice is to "fine-tune the trim" until the motor stops.
+
+#### The solution
+
+1. **16-bit PWM.** The firmware drives the ESCs with the ESP32's LEDC peripheral at 16 bits (class `EscPwm`): steps of 0.3 µs, and 90 gives exactly 1500 µs. Commands with decimals (91.7, say) are no longer truncated, and an invalid command (`NaN`) gives neutral.
+2. **A trim per motor**, in µs, that shifts the whole command onto the real neutral of its ESC:
+
+$$\text{pulse} = 1500 + \text{trim}_i + (M_i - 90)\cdot\frac{1000}{180}, \quad \text{limited to } 1000\text{–}2000\ \mu\text{s}$$
+
+The control code is unchanged: it still writes 90 for neutral, and the ESC protection (see [6.3](#63-safety-layers-in-the-firmware)) still works on the 0–180 command. Only the last conversion to a pulse adds the trim. Forward and reverse stay symmetric around the real neutral.
+
+The trims are stored on the computer, in `config.json`, like the compass calibration. The dashboard sends them in the `Init` message (see [6.1](#61-handshake-how-a-robot-gets-its-identity)), after the calibration: `Nemo3,492,-982,3489,3274,0,8,-5`. A firmware that does not know trims ignores the extra values, and a firmware that receives none keeps 0. A trim larger than ±100 µs is clamped: it is more likely a typo than a real ESC. Until the robot is initialized (a few seconds after power-up) the trims are 0. That is not a problem, since a robot always starts in STOP.
+
+#### Measuring the trims
+
+A trim belongs to an ESC, not to a robot: measure again when an ESC is replaced. Two test sketches are in `system/esc_tests/`. Both use the same 16-bit PWM as the firmware, without Wi-Fi or MQTT, and accept pulses from 1400 to 1600 µs:
+
+- `test_neutre_esc/`: the three ESCs at once, on GPIO 25, 26 and 32 (M1, M2, M3);
+- `test_esc/`: one ESC on GPIO 13, to test ESCs one at a time.
+
+1. Keep the propellers clear of anything. Unplug the red wire of the ESC from VIN while the ESP32 is on USB: the ESP32 then takes its power from USB and the ESCs from the battery. Keep the black and signal wires connected.
+2. Upload the sketch, then open the serial monitor
+
+   ```bash
+   arduino-cli monitor -p /dev/cu.usbserial-0001 --config baudrate=115200 --config dtr=off --config rts=off
+   ```
+   
+   Type a pulse in µs and press Enter: the sketch answers `Signal : 1500 us`. What you type is not echoed.
+3. Plug the battery: the ESCs beep when they arm.
+4. Raise the pulse step by step from 1500: the **high** limit is the last value where the motor does not move or cough. Run it again in reverse (`1400`), and lower the pulse step by step from 1500: that gives the **low** limit.
+5. Compute `trim = (low + high) / 2 − 1500` and round it to 0.5 µs.
+6. Unplug the battery before stopping the monitor (Ctrl+C).
+
+#### Putting them in `config.json`
+
+Add `"trim": [M1, M2, M3]` to the robot's line, in µs, in the order of GPIO 25, 26 and 32:
+
+```json
+"B4:BF:E9:0E:2B:10": {"id": "Nemo1", "calib": [-600, 400, 4500, 4500], "trim": [5, 5, 12]},
+```
 
 ---
 
@@ -322,7 +373,7 @@ To do both at once, the firmware simply adds them, since the equations are linea
 
 ### 7.2 From forces to ESC commands
 
-The ESCs take a servo-style command between 0 and 180, where 90 is neutral (1500 µs). Each force goes through the same chain in every mode:
+The ESCs take a servo-style command between 0 and 180, where 90 is neutral (1500 µs, shifted by the trim of each ESC, see [6.4](#64-esc-trim-centring-each-esc)). Each force goes through the same chain in every mode:
 
 ```mermaid
 flowchart LR

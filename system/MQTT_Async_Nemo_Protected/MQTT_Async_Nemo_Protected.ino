@@ -12,13 +12,15 @@
 //  - <name>/desired_pos = "x,y": position target in one message, for a target that moves (formation).
 //    Unlike desired_x_pos / desired_y_pos it does not reset the controllers, unless the target jumps
 //    by more than <name>/target_jump (camera px, default 30): then it is a new goal, reset as before.
+// ESC output: 16-bit PWM (0.3 us steps) instead of ESP32Servo (10 bits, 19.5 us steps: write(90) sent
+// 1484 us, and the bidirectional ESCs twitched at STOP). Per-motor trim (us) corrects each ESC's
+// own neutral: the dashboard sends it in the Init message, from config.json ("trim": [t1, t2, t3]).
 // Every safety parameter is tunable live over MQTT (see onMqttMessage). Values are not saved:
 // the defaults below come back at every reboot.
 
 #include <WiFi.h>
 #include <AsyncMqttClient.h>
 #include <Ticker.h>
-#include <ESP32Servo.h>
 #include <ArduinoOTA.h>
 
 #include <Wire.h>
@@ -30,9 +32,41 @@ const int mqttPort = 1883;
 // DEFAULT IDENTITY: Will be overwritten by the Dashboard on boot
 String robotName = "Unassigned"; 
 
-Servo Moteur1;
-Servo Moteur2;
-Servo Moteur3;
+// ESC output, servo-angle convention: 0..180, 90 = neutral.
+// Pulse = 1500 us + trim + (angle - 90) * 1000/180, limited to 1000..2000 us.
+// trim (us) shifts the whole command onto the ESC's real neutral, measured as the middle of the
+// motor's deadband. It comes from the dashboard (Init message); 0 until the robot is initialized.
+// Core ESP32 2.0.x (ledcSetup / ledcAttachPin).
+const float TRIM_MAX_US = 100;   // a larger trim is refused: more likely a config error than a real ESC
+
+class EscPwm {
+  int channel;
+  volatile float trim_us = 0;
+
+  uint32_t angleToDuty(float angle) {
+    if (isnan(angle)) angle = 90;  // invalid computation: neutral
+    angle = constrain(angle, 0.0f, 180.0f);
+    float us = constrain(1500.0f + trim_us + (angle - 90.0f) * 1000.0f / 180.0f, 1000.0f, 2000.0f);
+    return (uint32_t)(us * 65536.0f / 20000.0f);
+  }
+
+public:
+  explicit EscPwm(int ch) : channel(ch) {}
+
+  void attach(int pin) {
+    ledcSetup(channel, 50, 16);
+    write(90);  // neutral ready before the pin is driven
+    ledcAttachPin(pin, channel);
+  }
+
+  void write(float angle) { ledcWrite(channel, angleToDuty(angle)); }
+  void setTrim(float us) { trim_us = constrain(us, -TRIM_MAX_US, TRIM_MAX_US); }
+  float getTrim() { return trim_us; }
+};
+
+EscPwm Moteur1(0);
+EscPwm Moteur2(1);
+EscPwm Moteur3(2);
 
 LSM303 compass;
 
@@ -401,13 +435,24 @@ void onMqttMessage(char* topic, char* payload, AsyncMqttClientMessageProperties 
     int comma2 = message.indexOf(',', comma1 + 1);
     int comma3 = message.indexOf(',', comma2 + 1);
     int comma4 = message.indexOf(',', comma3 + 1);
+    // Optional, newer dashboards: ",trim1,trim2,trim3" (us) after the compass calibration
+    int comma5 = message.indexOf(',', comma4 + 1);
+    int comma6 = comma5 > 0 ? message.indexOf(',', comma5 + 1) : -1;
+    int comma7 = comma6 > 0 ? message.indexOf(',', comma6 + 1) : -1;
 
     if (comma1 > 0 && comma4 > 0) {
       robotName = message.substring(0, comma1);
       x_offset = message.substring(comma1 + 1, comma2).toFloat();
       y_offset = message.substring(comma2 + 1, comma3).toFloat();
       x_scale = message.substring(comma3 + 1, comma4).toFloat();
-      y_scale = message.substring(comma4 + 1).toFloat();
+      y_scale = message.substring(comma4 + 1, comma5 > 0 ? comma5 : message.length()).toFloat();
+
+      if (comma7 > 0) {
+        Moteur1.setTrim(message.substring(comma5 + 1, comma6).toFloat());
+        Moteur2.setTrim(message.substring(comma6 + 1, comma7).toFloat());
+        Moteur3.setTrim(message.substring(comma7 + 1).toFloat());
+      }
+      Serial.printf("ESC trims (us): %.1f %.1f %.1f\n", Moteur1.getTrim(), Moteur2.getTrim(), Moteur3.getTrim());
 
       last_mqtt_rx = millis();
       Serial.println("--- SWARM INITIALIZED ---");
@@ -565,11 +610,11 @@ void onWifiDisconnect(WiFiEvent_t event, WiFiEventInfo_t info) {
 void setup() {
   Serial.begin(115200);
 
-  Moteur1.attach(25, 1000, 2000);
-  Moteur2.attach(26, 1000, 2000);
-  Moteur3.attach(32, 1000, 2000);
-  // Send neutral right away so the bidirectional ESCs arm on 1500 us, never on a random pulse
-  Moteur1.write(NEUTRAL); Moteur2.write(NEUTRAL); Moteur3.write(NEUTRAL);
+  Moteur1.attach(25);
+  Moteur2.attach(26);
+  Moteur3.attach(32);
+  // attach() already sends neutral (1500 us, no trim yet), so the bidirectional ESCs arm on it,
+  // never on a random pulse
 
   Wire.begin(21, 22);
   compass.init();
