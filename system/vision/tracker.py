@@ -78,9 +78,8 @@ class VisionTracker:
         
         # Callbacks pour injecter les données dans l'orchestrateur externe
         self.on_robot_detected: Optional[Callable[[int, float, float], None]] = None
-        # (image annotée RGB redimensionnée pour l'UI, au ratio de la caméra ; image brute BGR de la caméra ;
-        #  image annotée BGR en pleine résolution, pour les vidéos avec les rectangles du CNN)
-        self.on_frame_ready: Optional[Callable[[np.ndarray, np.ndarray, np.ndarray], None]] = None
+        # (image annotée RGB redimensionnée pour l'UI, au ratio de la caméra ; image brute BGR de la caméra)
+        self.on_frame_ready: Optional[Callable[[np.ndarray, np.ndarray], None]] = None
 
     def start(self) -> bool:
         """Initialise le modèle IA et ouvre le flux vidéo."""
@@ -246,7 +245,7 @@ class VisionTracker:
             rgb_frame = cv2.cvtColor(resized_frame, cv2.COLOR_BGR2RGB)
             
             # frame : image brute, sans annotations ni redimensionnement
-            self.on_frame_ready(rgb_frame, frame, annotated_frame)
+            self.on_frame_ready(rgb_frame, frame)
         self._log_stats(t1 - t0, t2 - t1, time.perf_counter() - t2)
         return True
 

@@ -81,7 +81,7 @@ class SwarmOrchestrator:
         self.compass_up: Dict[int, float] = {}
         self.ui.require_compass_up = not simulation and any(h.script == "virtual_lidar.py" for h in self.helpers.helpers)
 
-        # Lidar map (sim videos and right half of the real+sim video) and trial recorders
+        # Lidar map (window and right half of the trial video) and trial recorder
         vl_cfg, swarm_cfg = self.config.get("virtual_lidar", {}), self.config.get("swarm", {})
         k = swarm_cfg.get("brain_per_scan_unit", 960 / frame_size[0])
         # In simulation the walls of the simulator are shown even if config.json does not list them
@@ -94,14 +94,7 @@ class SwarmOrchestrator:
         self.swarm_map = SwarmMap(list(self.swarm_states), frame_size, radius / k,
                                   pool=vl_cfg.get("pool"), walls=walls,
                                   heading_sign=1.0 if vl_cfg.get("heading_sign", 1) >= 0 else -1.0, sim=simulation)
-        # Three independent recordings (they can run at the same time):
-        # "swarm" = real + sim side by side, "sim" = map only, "real" = camera only; each with its .jsonl log
-        self.recorders = {
-            "swarm": TrialRecorder(prefix="swarm"),
-            "sim": TrialRecorder(prefix="sim", size=(PANEL_W, PANEL_H)),
-            "real": TrialRecorder(prefix="real", size=(PANEL_W, PANEL_H)),
-        }
-        self.recorder = self.recorders["swarm"]
+        self.recorder = TrialRecorder()
 
         # Moving formation (camera positions): same pool and walls as the lidar map, in camera px.
         # Margin around each robot center: its radius (camera px) + 10 px
@@ -113,9 +106,8 @@ class SwarmOrchestrator:
 
         self.latest_raw_frame = None
         self.latest_ui_frame = None     # last annotated frame from the vision thread, for the interface
-        self.latest_cnn_frame = None    # same with the CNN boxes, full resolution (BGR), for the videos
-        self.video_cnn = False          # CNN vision checkbox: real videos show the CNN boxes
         self._shown_ui_frame = None
+        self.map_window_open = False
 
         self.is_recording_pictures = False
         self.snapshot_requested = False  # save only the next frame
@@ -172,9 +164,7 @@ class SwarmOrchestrator:
         self.ui.on_window_close = self.shutdown
         self.ui.on_compass_up = self._handle_compass_up
         self.ui.on_video_toggle = self._handle_video_toggle
-        self.ui.on_lidar_toggle = self._handle_lidar_toggle
-        self.ui.on_formation_toggle = self._handle_formation_toggle
-        self.ui.on_cnn_toggle = self._handle_cnn_toggle
+        self.ui.on_map_toggle = self._handle_map_toggle
         self.ui.on_optimized_shape_request = self._handle_optimized_shape_request
         self.ui.on_formation_start = self.start_formation
         self.ui.on_formation_stop = self.stop_formation
@@ -269,62 +259,25 @@ class SwarmOrchestrator:
     # TRIAL VIDEO AND LIDAR MAP
     # ==========================================
 
-    def _handle_video_toggle(self, kind: str, start: bool) -> bool:
-        """kind: "swarm" (real + sim + log), "sim" or "real"."""
-        recorder = self.recorders[kind]
+    def _handle_video_toggle(self, start: bool) -> bool:
         if start:
-            return recorder.start()
-        summary = recorder.stop()
+            return self.recorder.start()
+        summary = self.recorder.stop()
         if summary:
             self.ui.show_video_saved(summary)
         return True
 
-    def _handle_cnn_toggle(self, show: bool):
-        """CNN vision checkbox: CNN boxes in the real video and the real half of the real+sim video."""
-        self.video_cnn = show
-
-    def _handle_formation_toggle(self, show: bool):
-        """Formation checkbox: desired formation drawn on the map of the videos or not."""
-        self.swarm_map.show_formation = show
-
-    def _handle_lidar_toggle(self, show: bool):
-        """Lidar checkbox: lidar drawn on the map of the videos, or only the robots."""
-        self.swarm_map.show_lidar = show
-
-    def _real_frame(self):
-        """Camera view only, scaled into 960x540. CNN vision ticked: as on the dashboard (CNN boxes,
-        robot dots with their number, targets)."""
-        frame = self.latest_raw_frame
-        if self.video_cnn and self.latest_cnn_frame is not None:
-            frame = self.latest_cnn_frame
-        panel = place_in_panel(frame, PANEL_W, PANEL_H,
-                               "No camera (simulation)" if self.simulation else "No camera image")
-        if self.video_cnn and frame is not None:   # same overlay as the dashboard's video
-            panel = self.swarm_map.draw_markers_on_camera(panel, self._camera_markers())
-        return panel
-
-    def _sim_frame(self, started=None):
-        """Sim / lidar map only (960x540), with the time since `started`."""
-        return self.swarm_map.render(PANEL_W, PANEL_H, started)
-
-    def _camera_markers(self) -> dict:
-        """What the dashboard draws over its video, for the CNN vision videos: robots seen (same
-        rule as the dashboard: a position less than 5 s old) and their target in POSITION mode."""
-        now, markers = time.time(), {}
-        for r_id, st in self.swarm_states.items():
-            seen = st.x_pos >= 0 and st.y_pos >= 0 and (st.last_detection == 0 or now - st.last_detection < 5.0)
-            target = None
-            if st.state == ControlState.POSITION and st.desired_x_pos >= 0 and st.desired_y_pos >= 0:
-                target = (st.desired_x_pos, st.desired_y_pos)
-            markers[r_id] = {"pos": (st.x_pos, st.y_pos) if seen else None, "target": target}
-        return markers
+    def _handle_map_toggle(self, opened: bool):
+        self.map_window_open = opened
 
     def _video_frame(self):
         """Camera with the virtual walls on the left, lidar map on the right (both 960x540, same framing)."""
-        left = self._real_frame()
-        if self.latest_raw_frame is not None:
+        raw = self.latest_raw_frame
+        left = place_in_panel(raw, PANEL_W, PANEL_H,
+                              "No camera (simulation)" if self.simulation else "No camera image")
+        if raw is not None:
             left = self.swarm_map.draw_walls_on_camera(left)
-        right = self._sim_frame(self.recorder.started)
+        right = self.swarm_map.render(PANEL_W, PANEL_H, self.recorder.started)
         return np.hstack((left, right))
 
     def _trial_log(self) -> dict:
@@ -338,13 +291,15 @@ class SwarmOrchestrator:
         return snap
 
     def _media_loop(self):
-        """Every 25 ms: frames due for the recordings."""
+        """Every 25 ms: frames due for the recording, and the map window 20 times per second
+        (render 2 ms + display 2.3 ms)."""
         try:
-            self.swarm_map.set_formation(self.formation.view())
             self.recorder.tick(self._video_frame, self._trial_log)
-            sim_rec = self.recorders["sim"]
-            sim_rec.tick(lambda: self._sim_frame(sim_rec.started), self._trial_log)
-            self.recorders["real"].tick(self._real_frame, self._trial_log)
+            self._media_count = getattr(self, "_media_count", 0) + 1
+            if self.map_window_open and self._media_count % 2 == 0:
+                rec = self.recorder.started if self.recorder.active else None
+                bgr = self.swarm_map.render(PANEL_W, PANEL_H, rec)
+                self.ui.update_map_image(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
         except Exception as e:
             logger.error(f"Lidar map / video: {e}")
         self.root.after(25, self._media_loop)
@@ -367,14 +322,13 @@ class SwarmOrchestrator:
             self.mqtt.publish(f"Nemo{robot_id}/x_pos", x)
             self.mqtt.publish(f"Nemo{robot_id}/y_pos", y)
 
-    def _handle_frame_ready(self, rgb_frame, raw_frame, cnn_frame=None):
+    def _handle_frame_ready(self, rgb_frame, raw_frame):
         """New annotated frame from the vision system (called in the vision thread).
         Kept for the interface, which shows it from its own thread (_video_display_loop: Tkinter
         must only be used from its thread), and optionally saves the raw camera frame
         (no bounding boxes, full resolution) so it can be used for training."""
         self.latest_ui_frame = rgb_frame
         self.latest_raw_frame = raw_frame   # left half of the trial video
-        self.latest_cnn_frame = cnn_frame   # same with the CNN boxes (CNN vision checkbox)
         if self.is_recording_pictures or self.snapshot_requested:
             self.snapshot_requested = False
             filename = f"Pic/img_{int(time.time() * 1000)}.png"
@@ -631,10 +585,9 @@ class SwarmOrchestrator:
         logger.info("Application shutdown requested...")
         self.helpers.stop()  # first, so the swarm node sends no more commands
         self.formation.stop("shutdown")   # no more targets (every robot gets STOP just below anyway)
-        for recorder in self.recorders.values():   # close the video files properly
-            summary = recorder.stop()
-            if summary:
-                logger.info(f"Trial video saved: {summary['video']}")
+        summary = self.recorder.stop()   # close the video file properly
+        if summary:
+            logger.info(f"Trial video saved: {summary['video']}")
         try:
             for i in self.swarm_states:
                 self.mqtt.publish(f"Nemo{i}/state", float(ControlState.STOP.value))

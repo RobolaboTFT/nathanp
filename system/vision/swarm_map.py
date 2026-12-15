@@ -22,31 +22,15 @@ from core.lidar import heading_on_video
 # Same colors as the robot cards of the dashboard (Tk names), in BGR
 ROBOT_BGR = [(0, 255, 255), (73, 154, 238), (0, 0, 255), (255, 0, 0), (89, 89, 89),
              (0, 205, 0), (205, 0, 205), (205, 205, 0), (0, 165, 255), (205, 38, 125)]
-WHITE_TEXT_IDS = {3, 4, 5, 7, 10}  # robots whose number is written in white on the dashboard (dark color)
 POOL_BGR = (255, 226, 176)        # same water color as the simulator
 OUTSIDE_BGR = (70, 70, 70)        # image area outside the pool setting
 WALL_BGR = (100, 90, 90)
 CAMERA_WALL_BGR = (0, 140, 255)   # virtual walls on the camera image: orange, visible on the water
 CAMERA_WALL_OPACITY = 0.35        # the water and the robots stay visible under them
-PATH_BGR = (90, 90, 90)           # formation path A -> B and its final shape
 BEHAVIOURS = ["Avoid", "Aggregate", "Disperse", "Flock"]
 
 POSITION_FRESH_S = 1.0            # a robot not seen for longer is not drawn
 SCAN_FRESH_S = 0.5                # same for its last scan and swarm node view
-
-
-def _dashed_line(img, p1, p2, color, width, dash, gap):
-    """Dashed line from p1 to p2, like the dashboard's target line (Tk dash=(6, 4))."""
-    length = math.hypot(p2[0] - p1[0], p2[1] - p1[1])
-    if length < 1:
-        return
-    ux, uy = (p2[0] - p1[0]) / length, (p2[1] - p1[1]) / length
-    d = 0.0
-    while d < length:
-        e = min(d + dash, length)
-        cv2.line(img, (int(p1[0] + ux * d), int(p1[1] + uy * d)), (int(p1[0] + ux * e), int(p1[1] + uy * e)),
-                 color, width, cv2.LINE_AA)
-        d = e + gap
 
 
 def robot_bgr(robot_id: int) -> Tuple[int, int, int]:
@@ -82,9 +66,6 @@ class SwarmMap:
         self.robots: Dict[int, RobotView] = {i: RobotView() for i in robot_ids}
         self.settings = {"behaviour": None, "spacing": None, "heading": None}
         self.lock = threading.Lock()
-        self.show_lidar = True   # False: only the pool, walls and robots (no lidar areas, echoes, neighbours, command)
-        self.show_formation = True   # desired formation of a run in progress, from set_formation()
-        self.formation: Optional[dict] = None   # FormationRunner.view(), or None
 
     # ---------------------------------------------------------------- inputs
     def update_position(self, robot_id: int, x: float, y: float):
@@ -109,11 +90,6 @@ class SwarmMap:
                 self.settings["spacing"] = value
             elif name == "swarm_heading":
                 self.settings["heading"] = value
-
-    def set_formation(self, view: Optional[dict]):
-        """The formation run in progress (FormationRunner.view()), drawn if show_formation."""
-        with self.lock:
-            self.formation = view if view and view.get("running") else None
 
     def set_compass_up(self, robot_id: int, value: float):
         with self.lock:
@@ -184,15 +160,13 @@ class SwarmMap:
             # Lidar areas of all robots, blended once
             overlay = img.copy()
             for i, r in self.robots.items():
-                if self.show_lidar and now - r.scan_time <= SCAN_FRESH_S and len(r.area) > 2:
+                if now - r.scan_time <= SCAN_FRESH_S and len(r.area) > 2:
                     cv2.fillPoly(overlay, [np.array([P(*p) for p in r.area], np.int32)], robot_bgr(i))
             img = cv2.addWeighted(overlay, 0.22, img, 0.78, 0)
             for w in self.walls:
                 cv2.rectangle(img, P(w[0], w[1]), P(w[2], w[3]), WALL_BGR, -1)
-            if self.show_formation and self.formation is not None:
-                self._draw_formation(img, P, s)
             for i, r in self.robots.items():
-                if not self.show_lidar or now - r.scan_time > SCAN_FRESH_S:
+                if now - r.scan_time > SCAN_FRESH_S:
                     continue
                 dot = tuple(int(c * 0.6) for c in robot_bgr(i))
                 for p in r.echoes:
@@ -214,7 +188,7 @@ class SwarmMap:
                 (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 1)
                 cv2.putText(img, label, (c[0] - tw // 2, c[1] + th // 2), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
                             (0, 0, 0), 1, cv2.LINE_AA)
-                if not self.show_lidar or heading is None or now - r.debug_time > SCAN_FRESH_S:
+                if heading is None or now - r.debug_time > SCAN_FRESH_S:
                     continue
                 h = math.radians(heading)
                 ring = tuple(int(v * 0.6) for v in color)
@@ -230,61 +204,21 @@ class SwarmMap:
         self._draw_header(img, settings, recording_since)
         return img
 
-    def _draw_formation(self, img: np.ndarray, P, s: float):
-        """Desired formation (lock held): path A -> B, the shape at B in grey, the shape where it should
-        be now with each robot's place in its color, and a thin line from each robot to its place."""
-        f = self.formation
-        a, b = f["start"], f["end"]
-        cv2.arrowedLine(img, P(*a), P(*b), PATH_BGR, 2, cv2.LINE_AA, tipLength=0.04)
-        for label, p in (("A", a), ("B", b)):
-            cv2.putText(img, label, (P(*p)[0] + 6, P(*p)[1] - 6), cv2.FONT_HERSHEY_SIMPLEX, 0.6,
-                        PATH_BGR, 2, cv2.LINE_AA)
-        rad = max(3, int(round(self.radius * s)))
-        offsets = f["offsets"]
-        for ox, oy in offsets.values():                      # final shape at B
-            cv2.circle(img, P(b[0] + ox, b[1] + oy), rad, PATH_BGR, 1, cv2.LINE_AA)
-        cx, cy = f["center"]
-        now = time.monotonic()
-        for i, (ox, oy) in offsets.items():                  # shape now: each robot's place
-            color = robot_bgr(i)
-            place = P(cx + ox, cy + oy)
-            r = self.robots.get(i)
-            if r is not None and now - r.pos_time <= POSITION_FRESH_S:
-                cv2.line(img, P(r.x, r.y), place, color, 1, cv2.LINE_AA)
-            cv2.circle(img, place, rad, color, 2, cv2.LINE_AA)
-            cv2.drawMarker(img, place, color, cv2.MARKER_CROSS, rad, 2, cv2.LINE_AA)
-            cv2.putText(img, str(i), (place[0] + rad + 2, place[1] - rad), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
-                        color, 2, cv2.LINE_AA)
-
-    def draw_markers_on_camera(self, panel: np.ndarray, robots: Dict[int, dict]) -> np.ndarray:
-        """The dashboard's video overlay on a camera panel: for each robot seen, a dot in its color with
-        its number, and in POSITION mode a cross on its target with a dashed line to it.
-        robots: {id: {"pos": (x, y) or None, "target": (x, y) or None}} in frame units.
-        Same sizes as the dashboard (dot radius 9, cross 8, for a 640 px wide video), scaled to the panel."""
+    def draw_walls_on_camera(self, panel: np.ndarray) -> np.ndarray:
+        """The virtual lidar's walls over a camera panel (from place_in_panel), where the robots believe
+        they are: same scale as render(). Only the part inside the pool, the one the lidar sees.
+        Returns a new image: the panel is not modified."""
         s = min(panel.shape[1] / self.frame[0], panel.shape[0] / self.frame[1])
         P = lambda x, y: (int(round(x * s)), int(round(y * s)))
-        k = panel.shape[1] / 640.0
-        r, rt, w = max(3, round(9 * k)), max(3, round(8 * k)), max(1, round(2 * k))
-        out = panel.copy()
-        for i, m in robots.items():
-            color = robot_bgr(i)
-            pos, target = m.get("pos"), m.get("target")
-            if target is not None:
-                tx, ty = P(*target)
-                if pos is not None:
-                    _dashed_line(out, P(*pos), (tx, ty), color, w, 6 * k, 4 * k)
-                cv2.line(out, (tx - rt, ty - rt), (tx + rt, ty + rt), color, round(3 * k), cv2.LINE_AA)
-                cv2.line(out, (tx - rt, ty + rt), (tx + rt, ty - rt), color, round(3 * k), cv2.LINE_AA)
-        for i, m in robots.items():
-            if m.get("pos") is None:
-                continue
-            c = P(*m["pos"])
-            cv2.circle(out, c, r, robot_bgr(i), -1, cv2.LINE_AA)
-            cv2.circle(out, c, r, (0, 0, 0), 1, cv2.LINE_AA)
-            label, scale = str(i), 0.45 * k
-            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, scale, 2)
-            cv2.putText(out, label, (c[0] - tw // 2, c[1] + th // 2), cv2.FONT_HERSHEY_SIMPLEX, scale,
-                        (255, 255, 255) if i in WHITE_TEXT_IDS else (0, 0, 0), 2, cv2.LINE_AA)
+        left, top, right, bottom = self.pool
+        visible = [(max(l, left), max(t, top), min(r, right), min(b, bottom)) for l, t, r, b in self.walls]
+        visible = [w for w in visible if w[0] < w[2] and w[1] < w[3]]
+        overlay = panel.copy()
+        for w in visible:
+            cv2.rectangle(overlay, P(w[0], w[1]), P(w[2], w[3]), CAMERA_WALL_BGR, -1)
+        out = cv2.addWeighted(overlay, CAMERA_WALL_OPACITY, panel, 1.0 - CAMERA_WALL_OPACITY, 0)
+        for w in visible:
+            cv2.rectangle(out, P(w[0], w[1]), P(w[2], w[3]), CAMERA_WALL_BGR, 2, cv2.LINE_AA)
         return out
 
     def _draw_header(self, img: np.ndarray, settings: dict, recording_since: Optional[float]):
