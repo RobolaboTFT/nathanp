@@ -19,6 +19,7 @@ class MQTTManager:
         self.on_connection_change: Optional[Callable[[bool], None]] = None
         self.on_calibration_result: Optional[Callable[[int, str], None]] = None
         self.on_json_received: Optional[Callable[[int, str, dict], None]] = None  # scan / swarm_debug
+        self.on_robot_initialized: Optional[Callable[[int], None]] = None   # robot id, after its Init message
 
         self.client.on_connect = self._on_connect
         self.client.on_disconnect = self._on_disconnect
@@ -142,5 +143,7 @@ class MQTTManager:
             init_string = f"{r_id},{cal[0]},{cal[1]},{cal[2]},{cal[3]},{trim[0]},{trim[1]},{trim[2]}"
             self.publish(f"Init/{mac_address}", init_string)
             logger.info(f"Robot {mac_address} initialized as {r_id} with calibration {cal} and ESC trims {trim} us")
+            if self.on_robot_initialized and str(r_id).startswith("Nemo") and str(r_id)[4:].isdigit():
+                self.on_robot_initialized(int(str(r_id)[4:]))
         else:
             logger.warning(f"Unknown robot connection attempt (MAC: {mac_address})")

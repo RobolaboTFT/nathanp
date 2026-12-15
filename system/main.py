@@ -12,7 +12,7 @@ import signal
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import numpy as np           
 from scipy.optimize import linear_sum_assignment  
-from typing import Dict, Any
+from typing import Dict, Any, Optional
 from core.robot import RobotState, ControlState, robot_ids_from_config
 from network.mqtt_manager import MQTTManager
 from vision.tracker import VisionTracker
@@ -102,6 +102,8 @@ class SwarmOrchestrator:
             "real": TrialRecorder(prefix="real", size=(PANEL_W, PANEL_H)),
         }
         self.recorder = self.recorders["swarm"]
+        if not simulation:
+            self._load_compass_up()
 
         # Moving formation (camera positions): same pool and walls as the lidar map, in camera px.
         # Margin around each robot center: its radius (camera px) + 10 px
@@ -160,7 +162,8 @@ class SwarmOrchestrator:
         
         # Network > UI
         self.mqtt.on_telemetry_received = self._handle_telemetry
-        self.mqtt.on_connection_change = self.ui.set_connection_status
+        self.mqtt.on_connection_change = self._handle_connection_change
+        self.mqtt.on_robot_initialized = self._handle_robot_initialized
         self.mqtt.on_calibration_result = self._handle_calibration_result
         self.mqtt.on_json_received = lambda r, kind, data: self.swarm_map.on_json(r, kind, data)
         
@@ -259,11 +262,69 @@ class SwarmOrchestrator:
 
     def _handle_compass_up(self, robot_id: int, value: float):
         """'Motor 1 up' clicked: the compass value of this robot with motor 1 to the top of the video.
-        Kept for the session only (it changes between sessions) and sent to the virtual lidar."""
+        Sent to the virtual lidar and saved in config.json ("compass_up" of the robot, like its compass
+        calibration "calib"), so the next session starts with it. Click again if it has drifted."""
+        self._set_compass_up(robot_id, value)
+        logger.info(f"Nemo{robot_id}: motor 1 up at compass {value:.1f}°")
+        if self.simulation:
+            return   # the simulated compass is not the real robot's: config.json keeps the real value
+        info = self._robot_config(robot_id)
+        if info is None:
+            logger.warning(f"Nemo{robot_id} not in config.json: motor 1 up not saved")
+            return
+        old = info.get("compass_up")
+        info["compass_up"] = round(value % 360, 1)
+        self._save_config()
+        logger.info(f"Nemo{robot_id} motor 1 up saved in config.json: {old} -> {info['compass_up']}")
+
+    # The Cap (desired_orientation) follows compass_up: the robot keeps its motor 1 to the top of the
+    # video, so the direction dial and the swarm push in the video's directions. Sent when compass_up
+    # changes (the Motor 1 up button sends it itself), when a robot connects (its firmware starts at 0)
+    # and when the dashboard connects to the broker (references loaded from config.json).
+    CAP_AFTER_INIT_S = 1.0   # the robot subscribes to Nemo{i}/# only once it has its Init message
+
+    def _send_cap(self, robot_id: int):
+        value = self.compass_up.get(robot_id)
+        if value is None:
+            return
+        self._handle_ui_command(robot_id, "desired_orientation", round(value % 360, 1))
+        logger.info(f"Nemo{robot_id}: Cap set to motor 1 up ({value:.1f}°)")
+
+    def _handle_robot_initialized(self, robot_id: int):
+        """A robot (re)connected and got its Init message (MQTT thread)."""
+        if robot_id in self.compass_up:
+            threading.Timer(self.CAP_AFTER_INIT_S, self._send_cap, args=(robot_id,)).start()
+
+    def _handle_connection_change(self, connected: bool):
+        self.ui.set_connection_status(connected)
+        if connected:
+            for robot_id in list(self.compass_up):
+                self._send_cap(robot_id)
+
+    def _set_compass_up(self, robot_id: int, value: float):
         self.compass_up[robot_id] = value
+        self.ui.compass_up[robot_id] = value
         self.swarm_map.set_compass_up(robot_id, value)
         self.mqtt.publish(f"Nemo{robot_id}/compass_up", value)
-        logger.info(f"Nemo{robot_id}: motor 1 up at compass {value:.1f}°")
+
+    def _robot_config(self, robot_id: int) -> Optional[dict]:
+        """The entry of config.json's "robots" for Nemo{robot_id}, or None."""
+        for info in self.config.get("robots", {}).values():
+            if info.get("id") == f"Nemo{robot_id}":
+                return info
+        return None
+
+    def _load_compass_up(self):
+        """Motor 1 up references saved in config.json by an earlier session (real robots only)."""
+        loaded = []
+        for robot_id in self.swarm_states:
+            info = self._robot_config(robot_id)
+            value = info.get("compass_up") if info else None
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                self._set_compass_up(robot_id, float(value))
+                loaded.append(f"Nemo{robot_id}: {value:.1f}°")
+        if loaded:
+            logger.info(f"Motor 1 up from config.json: {', '.join(loaded)} (click Motor 1 up again if it has drifted)")
 
     # ==========================================
     # TRIAL VIDEO AND LIDAR MAP
