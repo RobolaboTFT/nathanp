@@ -91,11 +91,15 @@ class DashboardUI:
         self.compass_up: Dict[int, float] = {}
         self.require_compass_up = False  # set by main.py when the virtual lidar needs these references
         # Trial recording (side-by-side video + log) and lidar map window
-        self.on_video_toggle: Optional[Callable[[bool], bool]] = None   # returns False if it could not start
-        self.on_map_toggle: Optional[Callable[[bool], None]] = None
-        self.video_on = False
-        self.map_window: Optional[tk.Toplevel] = None
-        self.map_photo = None
+        # (kind, start) with kind "swarm" (real + sim + log), "sim" or "real"; returns False if it could not start
+        self.on_video_toggle: Optional[Callable[[str, bool], bool]] = None
+        # Show the lidar (areas, echoes, neighbours, command) on the map of the videos, or only the robots
+        self.on_lidar_toggle: Optional[Callable[[bool], None]] = None
+        # Show the desired formation (path, places) on the map of the videos
+        self.on_formation_toggle: Optional[Callable[[bool], None]] = None
+        # Show the CNN boxes on the camera in the real and real+sim videos
+        self.on_cnn_toggle: Optional[Callable[[bool], None]] = None
+        self.video_on = {"swarm": False, "sim": False, "real": False}
 
         # --- Hungarian shape assignment ---
         # Returns {robot_id: target_index} once robots are assigned, or None on error
@@ -625,21 +629,32 @@ class DashboardUI:
         self.canvas_video.bind("<Button-1>", self._on_video_click)
         frame_pic = ttk.Frame(self.frame_vis)
         frame_pic.pack()
-        ttk.Button(frame_pic, text="Record pictures", command=self._toggle_picture).pack(side=tk.LEFT)
+        ttk.Button(frame_pic, text="Auto-record pictures", command=self._toggle_picture).pack(side=tk.LEFT)
         self.lbl_pic = ttk.Label(frame_pic, text="", font=FONT_LABEL, width=14)
         self.lbl_pic.pack(side=tk.LEFT, padx=5)
         self._update_picture_label()
         ttk.Button(frame_pic, text="Snapshot", command=self._take_snapshot).pack(side=tk.LEFT)
 
-        # Trial recording: camera + lidar map side by side, with a log of the swarm (Videos/)
+        # Trial videos (Videos/), each with a log of the swarm: real + sim side by side, sim only, camera only
+        frame_vid = ttk.Frame(self.frame_vis)
+        frame_vid.pack(pady=(5, 0))
+        self.btn_video = {}
+        for kind in ("swarm", "sim", "real"):
+            self.btn_video[kind] = ttk.Button(frame_vid, text=self.VIDEO_LABELS[kind],
+                                              command=lambda k=kind: self._toggle_video(k))
+            self.btn_video[kind].pack(side=tk.LEFT, padx=2)
         frame_rec = ttk.Frame(self.frame_vis)
-        frame_rec.pack(pady=(5, 0))
-        self.btn_video = ttk.Button(frame_rec, text="Record video", command=self._toggle_video)
-        self.btn_video.pack(side=tk.LEFT)
-        self.lbl_video = ttk.Label(frame_rec, text="Not recording", font=FONT_LABEL, foreground="gray40", width=14)
+        frame_rec.pack(pady=(3, 0))
+        self.lbl_video = ttk.Label(frame_rec, text="No video recording", font=FONT_LABEL, foreground="gray40")
         self.lbl_video.pack(side=tk.LEFT, padx=5)
-        self.map_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(frame_rec, text="Lidar map", variable=self.map_var, command=self._toggle_map).pack(side=tk.LEFT)
+        self.lidar_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frame_rec, text="Lidar", variable=self.lidar_var, command=self._toggle_lidar).pack(side=tk.LEFT)
+        self.formation_var = tk.BooleanVar(value=True)
+        ttk.Checkbutton(frame_rec, text="Formation", variable=self.formation_var,
+                        command=self._toggle_formation).pack(side=tk.LEFT, padx=(5, 0))
+        self.cnn_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(frame_rec, text="CNN vision", variable=self.cnn_var,
+                        command=self._toggle_cnn).pack(side=tk.LEFT, padx=(5, 0))
 
     # ==========================================
     # PRIVATE METHODS (inputs)
@@ -1026,48 +1041,38 @@ class DashboardUI:
         for param, var in self.pid_vars.items():
             var.set(f"{getattr(state, param, 0.0):g}")
 
-    def _toggle_video(self):
-        want = not self.video_on
-        ok = self.on_video_toggle(want) if self.on_video_toggle else False
+    VIDEO_LABELS = {"swarm": "Record real+sim video", "sim": "Record sim video", "real": "Record real video"}
+    VIDEO_NAMES = {"swarm": "real+sim", "sim": "sim", "real": "real"}
+
+    def _toggle_video(self, kind: str):
+        want = not self.video_on[kind]
+        ok = self.on_video_toggle(kind, want) if self.on_video_toggle else False
         if want and not ok:
             self.show_status("Video recording could not start (see the terminal).", "error")
             return
-        self.video_on = want
-        self.btn_video.config(text="Stop video" if want else "Record video")
-        self.lbl_video.config(text="● Recording" if want else "Not recording",
-                              foreground="#c62828" if want else "gray40")
+        self.video_on[kind] = want
+        name = self.VIDEO_NAMES[kind]
+        self.btn_video[kind].config(text=f"Stop {name} video" if want else self.VIDEO_LABELS[kind])
+        active = [self.VIDEO_NAMES[k] for k, on in self.video_on.items() if on]
+        self.lbl_video.config(text="● Recording: " + ", ".join(active) if active else "No video recording",
+                              foreground="#c62828" if active else "gray40")
 
     def show_video_saved(self, summary: dict):
         """Called by main.py when a recording is closed."""
-        self.show_status(f"Video saved: {summary['video']} ({summary['duration_s']} s) and log {summary['log']}.", "success")
+        log = f" and log {summary['log']}" if summary.get("log") else ""
+        self.show_status(f"Video saved: {summary['video']} ({summary['duration_s']} s){log}.", "success")
 
-    def _toggle_map(self):
-        if self.map_var.get():
-            self.map_window = tk.Toplevel(self.root)
-            self.map_window.title("Lidar map")
-            self.map_label = tk.Label(self.map_window, bg="black")
-            self.map_label.pack()
-            self.map_window.protocol("WM_DELETE_WINDOW", self._close_map)
-        else:
-            self._close_map()
-            return
-        if self.on_map_toggle:
-            self.on_map_toggle(True)
+    def _toggle_cnn(self):
+        if self.on_cnn_toggle:
+            self.on_cnn_toggle(self.cnn_var.get())
 
-    def _close_map(self):
-        self.map_var.set(False)
-        if self.map_window is not None:
-            self.map_window.destroy()
-            self.map_window = None
-        if self.on_map_toggle:
-            self.on_map_toggle(False)
+    def _toggle_formation(self):
+        if self.on_formation_toggle:
+            self.on_formation_toggle(self.formation_var.get())
 
-    def update_map_image(self, rgb: np.ndarray):
-        """Shows a new lidar map image in its window (Tk thread)."""
-        if self.map_window is None:
-            return
-        self.map_photo = ImageTk.PhotoImage(image=Image.fromarray(rgb))
-        self.map_label.config(image=self.map_photo)
+    def _toggle_lidar(self):
+        if self.on_lidar_toggle:
+            self.on_lidar_toggle(self.lidar_var.get())
 
     def _toggle_picture(self):
         self.pic_on = not self.pic_on

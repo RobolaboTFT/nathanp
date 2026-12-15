@@ -1,5 +1,8 @@
-"""Recording of a swarm trial: one side-by-side video (raw camera on the left, lidar map on the right)
-and a log of the swarm state, both in Videos/.
+"""Recording of a swarm trial in Videos/. Three kinds, each with its own TrialRecorder:
+- "swarm": side-by-side video (camera with the virtual walls on the left, sim / lidar map on the right);
+- "sim": the sim / lidar map only;
+- "real": the camera view only.
+Each video comes with a log of the swarm state (<prefix>_<date>.jsonl), in step with its frames.
 
 The dashboard calls tick() regularly (from the Tk loop). The recorder writes FPS frames per second of
 real time, repeating the last frame if the dashboard was late, so the video always plays at real speed.
@@ -42,8 +45,12 @@ def place_in_panel(frame: Optional[np.ndarray], width: int, height: int, label: 
 
 
 class TrialRecorder:
-    def __init__(self, folder: str = "Videos"):
+    def __init__(self, folder: str = "Videos", prefix: str = "swarm",
+                 size: tuple = (2 * PANEL_W, PANEL_H), with_log: bool = True):
         self.folder = folder
+        self.prefix = prefix        # file name: <prefix>_<date>.mp4
+        self.size = size            # (width, height) of the video
+        self.with_log = with_log    # also write <prefix>_<date>.jsonl
         self.active = False
         self.started: Optional[float] = None    # time.monotonic() of the start
         self.video_path = self.log_path = ""
@@ -57,11 +64,11 @@ class TrialRecorder:
     def start(self) -> bool:
         os.makedirs(self.folder, exist_ok=True)
         stamp = time.strftime("%Y-%m-%d_%H-%M-%S")
-        self.video_path = os.path.join(self.folder, f"swarm_{stamp}.mp4")
-        self.log_path = os.path.join(self.folder, f"swarm_{stamp}.jsonl")
+        self.video_path = os.path.join(self.folder, f"{self.prefix}_{stamp}.mp4")
+        self.log_path = os.path.join(self.folder, f"{self.prefix}_{stamp}.jsonl") if self.with_log else ""
         writer = None
         for codec in ("avc1", "mp4v"):   # H.264 plays everywhere; mp4v as a fallback
-            writer = cv2.VideoWriter(self.video_path, cv2.VideoWriter_fourcc(*codec), FPS, (2 * PANEL_W, PANEL_H))
+            writer = cv2.VideoWriter(self.video_path, cv2.VideoWriter_fourcc(*codec), FPS, self.size)
             if writer.isOpened():
                 logger.info(f"Recording {self.video_path} ({codec}, {FPS} fps)")
                 break
@@ -70,7 +77,7 @@ class TrialRecorder:
         if writer is None:
             logger.error("No video codec available: recording not started")
             return False
-        log = open(self.log_path, "w")
+        log = open(self.log_path, "w") if self.with_log else None
         self._frames = self._dropped = self._repeat = 0
         self.started = time.monotonic()
         self.active = True
@@ -78,7 +85,7 @@ class TrialRecorder:
         self._thread.start()
         return True
 
-    def tick(self, make_frame: Callable[[], np.ndarray], make_log: Callable[[], dict]):
+    def tick(self, make_frame: Callable[[], np.ndarray], make_log: Optional[Callable[[], dict]] = None):
         """Writes the frames due since the last tick (0, 1, or more if the dashboard was late)."""
         if not self.active:
             return
@@ -88,7 +95,7 @@ class TrialRecorder:
         frame = make_frame()
         for _ in range(min(due, MAX_CATCH_UP)):
             record = None
-            if self._frames % LOG_EVERY == 0:
+            if self.with_log and make_log is not None and self._frames % LOG_EVERY == 0:
                 record = dict(make_log(), t=round(self._frames / FPS, 2), time=time.strftime("%H:%M:%S"))
             try:
                 self._queue.put_nowait((frame, record))
@@ -128,7 +135,8 @@ class TrialRecorder:
                     repeat, self._repeat = self._repeat, 0
                 for _ in range(repeat):
                     writer.write(last)
-            if record is not None:
+            if record is not None and log is not None:
                 log.write(json.dumps(record) + "\n")
         writer.release()
-        log.close()
+        if log is not None:
+            log.close()
