@@ -120,14 +120,27 @@ class MQTTManager:
         logger.warning(f"Calibration received for unknown robot {robot_name}")
         return None
 
+    @staticmethod
+    def _esc_trim(robot_info: Dict[str, Any]) -> list:
+        """ESC trims [t1, t2, t3] in us from config.json ("trim"): the shift that puts each motor's
+        command on its ESC's real neutral (middle of the measured deadband). [0, 0, 0] if absent or invalid."""
+        trim = robot_info.get("trim", [0, 0, 0])
+        if (not isinstance(trim, (list, tuple)) or len(trim) != 3
+                or not all(isinstance(t, (int, float)) and not isinstance(t, bool) for t in trim)):
+            logger.warning(f"Invalid ESC trim for {robot_info.get('id')}: {trim!r}, using [0, 0, 0]")
+            return [0, 0, 0]
+        return list(trim)
+
     def _handle_swarm_hello(self, mac_address: str) -> None:
         """Answers a robot that responds to the handshake by giving its calibration and ID."""
         if mac_address in self.robots_config:
             robot_info = self.robots_config[mac_address]
             r_id = robot_info["id"]
             cal = robot_info["calib"]
-            init_string = f"{r_id},{cal[0]},{cal[1]},{cal[2]},{cal[3]}"
+            trim = self._esc_trim(robot_info)
+            # Compass calibration, then the ESC trims in us (an older firmware ignores the trims)
+            init_string = f"{r_id},{cal[0]},{cal[1]},{cal[2]},{cal[3]},{trim[0]},{trim[1]},{trim[2]}"
             self.publish(f"Init/{mac_address}", init_string)
-            logger.info(f"Robot {mac_address} initialized as {r_id} with calibration {cal}")
+            logger.info(f"Robot {mac_address} initialized as {r_id} with calibration {cal} and ESC trims {trim} us")
         else:
             logger.warning(f"Unknown robot connection attempt (MAC: {mac_address})")
