@@ -177,6 +177,58 @@ class ControllerTest(unittest.TestCase):
         r, (ox, _) = next(iter(ctrl.offsets.items()))
         self.assertAlmostEqual(st.targets[r][0], st.center[0] + ox + st.speed * 2.0, places=6)
 
+    def _assembly_end(self, offset_of_robot_1, lenient, t_max=120.0, dt=0.1, switch_at=None):
+        """Robots 2..5 on their places, robot 1 at its place + offset_of_robot_1(t); end of assembly (s),
+        None if still assembling at t_max. switch_at: the lenient box is ticked at this time."""
+        places = dict(zip(range(1, 6), place_template(self.tpl, self.start, 0.0)))
+        ctrl = FormationController(self.tpl, self.start, self.end, 0.0, places, FormationParams(lenient=lenient))
+        t = 0.0
+        while t < t_max:
+            if switch_at is not None and t >= switch_at:
+                ctrl.lenient = True
+            ox, oy = offset_of_robot_1(t)
+            pos = {r: (self.start[0] + o[0], self.start[1] + o[1]) for r, o in ctrl.offsets.items()}
+            pos[1] = (pos[1][0] + ox, pos[1][1] + oy)
+            if ctrl.step(pos, dt).phase != Phase.ASSEMBLE:
+                return t
+            t += dt
+        return None
+
+    @staticmethod
+    def _circling(t):
+        # 5..19 px from its place, back and forth every 4 s (real pool run 2026-12-15): the raw error
+        # is above 15 px often, never 3 s in a row below it
+        r = 12.0 + 7.0 * math.sin(2 * math.pi * t / 4.0)
+        return r * math.cos(t), r * math.sin(t)
+
+    def test_strict_by_default(self):
+        self.assertFalse(FormationParams().lenient)
+
+    def test_strict_a_robot_circling_or_a_bit_off_blocks_the_assembly(self):
+        self.assertIsNone(self._assembly_end(self._circling, lenient=False))
+        self.assertIsNone(self._assembly_end(lambda t: (18.0, 0.0), lenient=False))
+
+    def test_lenient_robot_circling_around_its_place_ends_the_assembly(self):
+        end = self._assembly_end(self._circling, lenient=True)
+        self.assertIsNotNone(end)
+        self.assertLess(end, FormationParams().assemble_timeout_s)
+
+    def test_lenient_robot_stuck_a_bit_off_its_place_does_not_block_the_run(self):
+        p = FormationParams()
+        end = self._assembly_end(lambda t: (18.0, 0.0), lenient=True)
+        self.assertIsNotNone(end)
+        self.assertGreaterEqual(end, p.assemble_timeout_s)
+        self.assertLess(end, p.assemble_timeout_s + p.assemble_hold_s + 1.0)
+
+    def test_lenient_robot_far_from_its_place_still_blocks_the_run(self):
+        self.assertIsNone(self._assembly_end(lambda t: (35.0, 0.0), lenient=True))
+
+    def test_ticking_lenient_during_a_blocked_assembly_unblocks_it(self):
+        # stuck for 60 s in strict mode, then the box is ticked: the timeout is already past
+        end = self._assembly_end(lambda t: (18.0, 0.0), lenient=False, switch_at=60.0)
+        self.assertIsNotNone(end)
+        self.assertLess(end, 60.0 + FormationParams().assemble_hold_s + 1.0)
+
     def test_radius(self):
         self.assertAlmostEqual(template_radius(make_template("line", 3, 50.0)), 50.0)
 

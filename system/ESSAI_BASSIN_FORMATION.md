@@ -48,7 +48,7 @@ Paramètres dans `core/formation.py` (`FormationParams`), la vitesse se règle a
 | Le centre avance puis s'arrête sans cesse (vitesse en dents de scie) | Baisser la vitesse, ou monter `error_stop` (40) |
 | La forme se déforme mais le centre ne ralentit pas | Baisser `error_ok` (15) |
 | Les robots restent toujours en retard d'une même distance dans le sens du trajet | `lead_s` = retard / vitesse (ex. 10 px de retard à 5 px/s → 2 s) |
-| L'assemblage ne finit jamais | Monter `assemble_tol` (15), vérifier les gains POSITION |
+| L'assemblage ne finit jamais | Par défaut (strict) : chaque robot à 15 px ou moins (`assemble_tol`) pendant 3 s d'affilée. Si un robot tourne autour de sa place ou reste un peu à côté, cocher **Assembly lenient** (même pendant l'essai) : erreur lissée sur 2 s, et 25 px suffisent après 45 s. Un robot toujours décalé du même côté : gains POSITION |
 | Les robots s'arrêtent net à chaque nouvelle cible | `target_jump` trop bas : `mosquitto_pub -t NemoX/target_jump -m 50` |
 | Oscillations autour de la place | Gains POSITION du firmware, comme d'habitude |
 

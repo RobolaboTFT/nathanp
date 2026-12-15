@@ -181,6 +181,7 @@ class SwarmOrchestrator:
         self.ui.on_optimized_shape_request = self._handle_optimized_shape_request
         self.ui.on_formation_start = self.start_formation
         self.ui.on_formation_stop = self.stop_formation
+        self.ui.on_formation_lenient = self.formation.set_lenient
         self.ui.formation_view = self.formation.view
         
         # Vision > Network & UI

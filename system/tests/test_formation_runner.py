@@ -57,6 +57,21 @@ class RunnerTest(unittest.TestCase):
         self.assertAlmostEqual(self.runner.ctrl.start[0], 152.0)
         self.assertAlmostEqual(self.runner.ctrl.orientation_deg, math.degrees(math.atan2(-(170 - 176), 230 - 152)))
 
+    def test_lenient_box_applies_to_the_next_run_and_the_one_in_progress(self):
+        self.assertFalse(self.runner.lenient)
+        self.runner.start("triangle", 40.0, (230.0, 170.0), scattered())
+        self.assertFalse(self.runner.ctrl.lenient)
+        self.runner.set_lenient(True)
+        self.assertTrue(self.runner.ctrl.lenient)
+        self.runner.tick(scattered(), 0.0)
+        self.assertTrue(self.runner.view()["lenient"])
+        self.assertTrue(self.runner.log_entry()["lenient"])
+        self.runner.stop()
+        self.runner.start("triangle", 40.0, (230.0, 170.0), scattered())
+        self.assertTrue(self.runner.ctrl.lenient)
+        self.runner.set_lenient(False)
+        self.assertFalse(self.runner.ctrl.lenient)
+
     def test_ticks_send_desired_pos_and_reach_the_end(self):
         positions = scattered()
         self.runner.start("triangle", 40.0, (230.0, 170.0), positions, start=(110.0, 170.0), orientation_deg=0.0)

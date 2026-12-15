@@ -37,6 +37,14 @@ class FormationRunner:
         self.stop_reason = ""
         self._last_tick: Optional[float] = None
         self._lost_since: Dict[int, float] = {}
+        self.lenient = self.params.lenient
+
+    def set_lenient(self, lenient: bool):
+        """Lenient assembly (see FormationParams.lenient), for the next runs and the one in progress."""
+        self.lenient = bool(lenient)
+        if self.ctrl is not None:
+            self.ctrl.lenient = self.lenient
+        logger.info(f"Formation: {'lenient' if self.lenient else 'strict'} assembly")
 
     @property
     def running(self) -> bool:
@@ -66,7 +74,9 @@ class FormationRunner:
         problems = check_path(template, start, end, orientation_deg, self.pool, self.walls, self.margin)
         if problems:
             return problems
-        params = self.params if v_max is None else dataclasses.replace(self.params, v_max=float(v_max))
+        params = dataclasses.replace(self.params, lenient=self.lenient)
+        if v_max is not None:
+            params = dataclasses.replace(params, v_max=float(v_max))
         if params.v_max <= 0:
             return ["the speed must be positive"]
         self.ctrl = FormationController(template, start, end, orientation_deg,
@@ -124,10 +134,10 @@ class FormationRunner:
                 "start": c.start, "end": c.end, "orientation": c.orientation_deg,
                 "offsets": dict(c.offsets)}
         if st is not None:
-            view.update(phase=st.phase.value, center=st.center, speed=st.speed, progress=st.progress,
+            view.update(lenient=c.lenient, phase=st.phase.value, center=st.center, speed=st.speed, progress=st.progress,
                         error=st.error, missing=list(st.missing), targets=dict(st.targets))
         else:
-            view.update(phase=c.phase.value, center=c.center(), speed=0.0, progress=0.0,
+            view.update(lenient=c.lenient, phase=c.phase.value, center=c.center(), speed=0.0, progress=0.0,
                         error=math.inf, missing=[], targets={})
         return view
 
@@ -138,7 +148,7 @@ class FormationRunner:
             return None if not self.stop_reason else {"ended": self.stop_reason}
         st = self.status
         return {
-            "shape": self.shape, "spacing": self.spacing, "phase": st.phase.value,
+            "shape": self.shape, "spacing": self.spacing, "phase": st.phase.value, "lenient": self.ctrl.lenient,
             "center": [round(st.center[0], 1), round(st.center[1], 1)],
             "speed": round(st.speed, 2), "progress": round(st.progress, 3),
             "error": None if math.isinf(st.error) else round(st.error, 1),

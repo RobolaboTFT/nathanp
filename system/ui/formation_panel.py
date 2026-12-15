@@ -4,6 +4,7 @@ Display and input only. The run itself is in core/formation_runner.py, reached t
 callbacks set by main.py:
   ui.on_formation_start(shape, spacing, end, start, orientation_deg, v_max) -> list of problems ([] = started)
   ui.on_formation_stop()
+  ui.on_formation_lenient(bool)   "Assembly lenient" box, also during a run
   ui.formation_view() -> dict (FormationRunner.view)
 The canvas uses the video frame (camera px), like the other target canvases.
 """
@@ -72,6 +73,12 @@ class MovingFormationPanel:
         ttk.Spinbox(face, from_=-180, to=180, increment=15, textvariable=self.angle_var, width=5).pack(side=tk.LEFT, padx=4)
         ttk.Label(face, text="°", font=FONT_TEXT).pack(side=tk.LEFT)
         row(3, "Orientation", face)
+        self.lenient_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(side, text="Assembly lenient", variable=self.lenient_var,
+                        command=self._toggle_lenient).pack(side=tk.TOP, anchor="w", pady=(6, 0))
+        ttk.Label(side, text="Assembly: error smoothed over 2 s, and 25 px is enough after 45 s\n"
+                             "(instead of every robot within 15 px for 3 s in a row).",
+                  font=FONT_TEXT, foreground="gray40", justify=tk.LEFT).pack(side=tk.TOP, anchor="w")
 
         btns = ttk.Frame(side)
         btns.pack(side=tk.TOP, anchor="w", pady=10)
@@ -142,6 +149,10 @@ class MovingFormationPanel:
         else:
             self.ui.show_status(f"Formation '{shape}' started: assembling, then moving.", "success")
 
+    def _toggle_lenient(self):
+        if self.ui.on_formation_lenient:
+            self.ui.on_formation_lenient(self.lenient_var.get())
+
     def _stop(self):
         if self.ui.on_formation_stop:
             self.ui.on_formation_stop()
@@ -188,7 +199,8 @@ class MovingFormationPanel:
         lines = [f"Phase     {view['phase']}",
                  f"Progress  {100 * view['progress']:.0f} %",
                  f"Speed     {view['speed']:.1f} px/s",
-                 f"Shape err {'-' if math.isinf(err) else f'{err:.0f} px'}"]
+                 f"Shape err {'-' if math.isinf(err) else f'{err:.0f} px'}",
+                 f"Assembly  {'lenient' if view.get('lenient') else 'strict'}"]
         if view.get("missing"):
             lines.append("Lost      " + ", ".join(f"Nemo{r}" for r in view["missing"]))
         self.lbl_state.config(text="\n".join(lines))

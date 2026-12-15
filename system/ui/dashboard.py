@@ -112,6 +112,7 @@ class DashboardUI:
         # on_formation_start(shape, spacing, end, start, orientation_deg, v_max) -> problems ([] = started)
         self.on_formation_start: Optional[Callable[..., list]] = None
         self.on_formation_stop: Optional[Callable[[], None]] = None
+        self.on_formation_lenient: Optional[Callable[[bool], None]] = None
         self.formation_view: Optional[Callable[[], dict]] = None
         
         self._build_ui()

@@ -201,6 +201,14 @@ class FormationParams:
     error_stop: float = 40.0        # px, ...and above this one it stops (linear in between)
     assemble_tol: float = 15.0      # px, every robot this close to its place...
     assemble_hold_s: float = 3.0    # ...for this long ends the assembly
+    # Lenient assembly (off by default, the "Assembly lenient" box of the tab; can be switched
+    # during a run). Strict: the raw error of every robot <= assemble_tol for assemble_hold_s. Lenient:
+    lenient: bool = False
+    assemble_filter_s: float = 2.0  # s, each robot's error smoothed over about this long (a robot circling
+                                    # 10-20 px around its place is "there")
+    assemble_timeout_s: float = 45.0  # s, after this long assembling...
+    assemble_tol_late: float = 25.0   # px, ...this looser tolerance is enough (a robot that stays a bit off
+                                      # its place must not block the run: the move then slows on the error)
     lead_s: float = 0.0             # s, targets published this far ahead along the travel (lag of the
                                     # proportional position control on a moving target; tune in the pool)
 
@@ -241,7 +249,10 @@ class FormationController:
         self.phase = Phase.ASSEMBLE
         self.s = 0.0           # distance travelled by the center
         self.speed = 0.0
-        self._settled_s = 0.0  # time spent with every robot within assemble_tol
+        self._settled_s = 0.0  # time spent with every robot within the assembly tolerance
+        self._assemble_t = 0.0  # time spent assembling
+        self._smoothed: Dict[int, float] = {}   # per-robot error, smoothed over assemble_filter_s
+        self.lenient = self.params.lenient       # can be changed during the run
 
     def center(self) -> Point:
         return (self.start[0] + self.s * self.direction[0], self.start[1] + self.s * self.direction[1])
@@ -259,7 +270,14 @@ class FormationController:
         error = math.inf if missing else max(errors.values(), default=0.0)
 
         if self.phase == Phase.ASSEMBLE:
-            self._settled_s = self._settled_s + dt if error <= p.assemble_tol else 0.0
+            self._assemble_t += dt
+            smoothed = self._smoothed_error(errors, missing, dt)   # kept up to date even when strict
+            if self.lenient:
+                tol = p.assemble_tol if self._assemble_t < p.assemble_timeout_s else p.assemble_tol_late
+                settled = smoothed <= tol
+            else:
+                settled = error <= p.assemble_tol
+            self._settled_s = self._settled_s + dt if settled else 0.0
             if self._settled_s >= p.assemble_hold_s:
                 self.phase = Phase.MOVE if self.length > 1e-9 else Phase.DONE
 
@@ -284,3 +302,16 @@ class FormationController:
         return FormationStatus(self.phase, targets, (cx, cy), self.speed,
                                self.s / self.length if self.length > 1e-9 else 1.0,
                                error, errors, missing)
+
+    def _smoothed_error(self, errors: Dict[int, float], missing: List[int], dt: float) -> float:
+        """Largest per-robot error after a first-order low-pass of time constant assemble_filter_s
+        (inf while a robot is missing). The camera position of a moving robot jitters and the position
+        control circles around the place: the raw error crosses any tolerance often."""
+        tau = self.params.assemble_filter_s
+        a = 1.0 if tau <= 0 else 1.0 - math.exp(-max(dt, 0.0) / tau)
+        for r, e in errors.items():
+            prev = self._smoothed.get(r)
+            self._smoothed[r] = e if prev is None else prev + a * (e - prev)
+        if missing:
+            return math.inf
+        return max((self._smoothed[r] for r in errors), default=0.0)
