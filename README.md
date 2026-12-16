@@ -238,7 +238,16 @@ Emergency stop: the red **STOP ALL** button, or the **Space** bar. Closing the d
 
 #### Moving Formation tab
 
-The robots take a shape (triangle, line, column, V, circle, grid) and carry it from a start point A to an end point B, keeping the distances between them. Click sets B, right-click sets A (without A, the formation starts from the centroid of the robots). See [13](#13-moving-formations).
+The robots take a shape (triangle, line, column, V, circle, grid) and carry it from a start point A to an end point B, keeping the distances between them. Click sets B, right-click sets A (without A, the formation starts from the centroid of the robots). The **Assembly lenient** box relaxes the end of the assembly when a robot circles its place or stays a little off it (see [13.3](#133-speed-of-the-center)). See [13](#13-moving-formations).
+
+#### Fixed Shape tab
+
+Choose a shape (the same as in Moving Formation), a spacing and an orientation (degrees, 0 = pointing right), then click on the pool: the detected robots go straight to the shape centered on the click. Each robot is given one place with the Hungarian algorithm (squared distances, as in the Optimized Shape and in the moving formation), then gets POSITION mode and its target. A new click sends the shape again, with a new assignment; **Send again here** sends it to the same point with the shape, spacing or orientation now chosen.
+
+- Under the mouse, dashed outlines show where the shape would go; they turn red, and the click is refused, when a place is too close to the pool edge or to a wall (same check as the moving formation).
+- After a click, the places sent are drawn in black with the robot number, and each robot is linked to its place.
+- Only the robots the camera sees at the click take part. A moving formation in progress is ended, without a STOP in between.
+- Stop the robots with **STOP ALL** (Space).
 
 #### Compass calibration
 
@@ -759,7 +768,7 @@ A run goes through three phases:
 stateDiagram-v2
     direction LR
     [*] --> ASSEMBLE: Go
-    ASSEMBLE --> MOVE: every robot within assemble_tol of its place for assemble_hold_s
+    ASSEMBLE --> MOVE: every robot within assemble_tol of its place for assemble_hold_s (lenient: see 13.3)
     MOVE --> DONE: center at B
     DONE --> [*]: Stop (the places are held until then)
     ASSEMBLE --> Stopped: Stop / robot lost > 3 s / mode changed
@@ -788,7 +797,18 @@ The **shape error** $e$ is the largest distance between a robot and its place. T
 | `accel` | 3 px/s² | Speeding up and braking of the center |
 | `error_ok` / `error_stop` | 15 / 40 px | Shape error for full speed / stop |
 | `assemble_tol` / `assemble_hold_s` | 15 px / 3 s | End of the assembly |
+| `lenient` | off (**Assembly lenient** box) | Lenient end of the assembly, see below |
+| `assemble_filter_s` | 2 s | Lenient: each robot's error is smoothed over about this long |
+| `assemble_timeout_s` / `assemble_tol_late` | 45 s / 25 px | Lenient: after this long assembling, this looser tolerance is enough |
 | `lead_s` | 0 s | Targets published this far ahead along the travel, to compensate the lag of the position control |
+
+**End of the assembly.** By default (strict), the travel starts when the raw error of every robot stays within `assemble_tol` for `assemble_hold_s` in a row. In the pool this can block the start for ever: on 2026-12-15, two robots circled 5 to 20 px around their places and a third stopped 16 px from its own, so the 5 were never all within 15 px for 3 s (2.6 s at best in 2 minutes). The **Assembly lenient** box of the Moving Formation tab, which can be ticked during a run, relaxes three rules:
+
+1. each robot is judged on its error smoothed over `assemble_filter_s` (a first-order low-pass), so a robot circling its place counts as there;
+2. after `assemble_timeout_s` of assembly, `assemble_tol_late` is enough, so a robot a little off its place does not block the run (the center then slows down on the error, see above);
+3. a robot far from its place (more than `assemble_tol_late`) or not detected still blocks the start.
+
+The time of assembly counts from Go: ticking the box after a minute stuck starts the travel about `assemble_hold_s` later. Replayed on the blocked trial of 2026-12-15, the lenient assembly ends after 8.5 s. The trial log says which mode was on (`"lenient"` in the `formation` entry).
 
 ### 13.4 Checking the path before Go
 
@@ -802,10 +822,12 @@ Before **Go** is enabled, the dashboard checks that every place stays inside the
 
 1. Choose the shape, the spacing (60 px in simulation, 80 with the real robots) and the speed.
 2. Click the end point B, and right-click the start point A if needed. The gray outlines show the shape at A and at B; the text under the buttons says if the path is OK or lists the problems.
-3. **Record video**, then **Go**: the robots go to POSITION, assemble, then travel. During the run, the outlines show where the places are now, and each robot is linked to its place; phase, progress, speed and shape error are shown on the right.
+3. **Record video**, then **Go**: the robots go to POSITION, assemble, then travel. If the assembly never ends (a robot circling its place), tick **Assembly lenient** without stopping (see [13.3](#133-speed-of-the-center)). During the run, the outlines show where the places are now, and each robot is linked to its place; phase, progress, speed and shape error are shown on the right.
 4. **Stop** sends STOP to the robots of the formation. **STOP ALL** works as usual. Changing the mode of a robot from another tab stops the formation (the other robots are stopped).
 
 In simulation: `python3 main.py --sim --no-wall --no-swarm` (with `--no-wall`, the central door is removed).
+
+To put the robots in a shape without moving it, use the **Fixed Shape** tab (see [5](#5-using-the-dashboard)): one click, the shape is centered there.
 
 ### 13.6 Measuring a trial
 
@@ -867,12 +889,13 @@ sequenceDiagram
 
 | File | Role |
 | :-- | :-- |
-| `core/formation.py` | Pure logic: templates, placing, assignment, path check, `FormationController` (phases and speed of the center). No MQTT, no Tkinter. |
-| `core/formation_runner.py` | One run on the dashboard side: starts it, sends the targets, stops the robots (lost robot, Stop), state for the UI and the log. |
-| `ui/formation_panel.py` | The **Moving Formation** tab. |
-| `main.py` | `start_formation` / `stop_formation`, the 200 ms loop `_formation_loop`, the `formation` entry of the trial log. |
+| `core/formation.py` | Pure logic: templates, placing, assignment, path check, `FormationController` (phases, strict or lenient assembly, speed of the center), `shape_targets` (fixed shape). No MQTT, no Tkinter. |
+| `core/formation_runner.py` | One run on the dashboard side: starts it, sends the targets, stops the robots (lost robot, Stop), `set_lenient`, state for the UI and the log. |
+| `ui/formation_panel.py` | The **Moving Formation** tab, with the **Assembly lenient** box. |
+| `ui/shape_panel.py` | The **Fixed Shape** tab. |
+| `main.py` | `start_formation` / `stop_formation`, the 200 ms loop `_formation_loop`, the `formation` entry of the trial log, `place_shape` (Fixed Shape tab). |
 | `analyse_formation.py` | Summary and plots of the runs of a trial log. |
-| `tests/test_formation*.py`, `tests/test_sim_desired_pos.py`, `tests/test_analyse_formation.py` | 33 tests: `../venv/bin/python -m unittest discover tests` from `system/`. |
+| `tests/test_formation*.py`, `tests/test_sim_desired_pos.py`, `tests/test_analyse_formation.py` | 44 tests: `../venv/bin/python -m unittest discover tests` from `system/`. |
 | `Documentation/figures/formation_figures.py` | Draws the figures of this section with the real code. |
 
 Limits: the path is a straight line, the shape is rigid (it does not adapt to obstacles), the assignment is never changed during a run, and everything depends on the camera. The firmware with `desired_pos` must be flashed on every robot before the pool tests.
