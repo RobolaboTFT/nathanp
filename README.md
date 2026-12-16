@@ -740,6 +740,10 @@ The dataset (`vision_training/data/`, about 2 GB) is not in Git. Ask for a copy,
 
 The robots take a shape and travel with it: _"make a triangle of 5 and go to the other end of the pool while keeping the shape and the distances between robots"_. This first version is **centralized**: the dashboard knows every position from the camera and gives each robot a moving target. The robots only use their usual POSITION control (state 2).
 
+<img src="images/formation_compilation.gif" width="640">
+
+_Pool trials of 2026-12-16 (×10): a triangle and a line cross the pool, then the robots change shape on the spot._
+
 ### 13.1 Principle: a virtual structure
 
 <img src="images/formation_principle.png" width="800">
@@ -767,6 +771,10 @@ stateDiagram-v2
 <img src="images/formation_templates.png" width="900">
 
 `spacing` is the distance between neighbouring robots along the shape. For the triangle with 5 robots, the 3 corners hold 3 robots and the 2 others sit in the middle of the back side and of one other side, so a side is 2 × spacing. When the sides do not hold the same number of robots (4, 5, 7 robots), the steps on the emptier sides are longer than `spacing`. The line is across the travel direction, the column along it. The orientation of the shape is the travel direction by default, or a fixed angle (degrees on the video, 0 = right, counterclockwise).
+
+In the pool, the 5 robots go from one shape to the next in 7 to 13 s (column, column across, V, grid, line; spacing 60 px). The video is ×8 between shapes and real time when a shape is formed (shape error 4 to 11 px):
+
+<img src="images/formation_changements_forme.gif" width="640">
 
 ### 13.3 Speed of the center
 
@@ -811,6 +819,27 @@ For each run found in the log: assembly and travel durations, shape error during
 Result in simulation (dashboard + simulator, triangle of 5, spacing 60, 15 px/s, 150 px): assembly about 20 s, travel 14 s, shape error at most 13.5 px during the travel (always below `error_ok`, so the center never slowed down), final distances 59–63 px for 60 wanted, 104–107 for 104, 119–123 for 120.
 
 <img src="images/formation_sim_results.png" width="900">
+
+#### In the pool (2026-12-16)
+
+5 robots, spacing 60 px, `v_max` 6 px/s, strict assembly, KP3 raised (see [7.8](#78-tuning-the-gains)). Measured with `analyse_formation.py`:
+
+| Run | Travel | Shape error during the travel (mean / p95 / max) | Distances at the end vs template (mean / max gap) |
+| :-- | :-- | :-- | :-- |
+| Triangle (`real_2026-12-16_12-00-06`) | 389 px in 66 s | 10.5 / 14.8 / 19.2 px | 4.2 / 7.9 px |
+| Line (`real_2026-12-16_12-10-53`) | 500 px in 93 s | 14.5 / 25.6 / 28.9 px | 4.4 / 10.3 px |
+
+<img src="images/formation_triangle.gif" width="640">
+
+<img src="images/formation_ligne.gif" width="640">
+
+_Triangle and line, ×8, from the start of the travel to the arrival._
+
+With the gain KP3 too low, the robots at the back fall behind: on the same triangle path the mean shape error was 21.5 px and the center only averaged 3.9 px/s. The center goes at `v_max` 80 to 92 % of the travel and the robots trail it by only 2 to 4 px, so the speed set in the tab, not the robots, limits how fast a formation goes: the robots reach 14 to 18 px/s when far from their place.
+
+The circle (`real_2026-12-16_11-46-50`) held its shape (error at most 15 px) for the first 230 px, shown below (×8, the CNN boxes were on during that trial). Then the error grew to 62 px and the center stopped at 86 % of the path.
+
+<img src="images/formation_cercle.gif" width="640">
 
 The pool test plan, with what to tune for each symptom, is in [system/ESSAI_BASSIN_FORMATION.md](system/ESSAI_BASSIN_FORMATION.md) (in French).
 
