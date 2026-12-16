@@ -6,7 +6,7 @@ import time
 import unittest
 from types import SimpleNamespace
 
-from core.formation import FormationParams, Phase
+from core.formation import FormationParams, Phase, make_template, shape_targets
 from core.formation_runner import LOST_STOP_S, FormationRunner
 from core.robot import ControlState, RobotState
 
@@ -135,7 +135,7 @@ class MainGlueTest(unittest.TestCase):
                                    root=SimpleNamespace(after=lambda ms, fn: None),
                                    FORMATION_PERIOD_MS=200)
         for name in ("_detected_positions", "start_formation", "stop_formation", "_formation_send",
-                     "_formation_loop"):
+                     "_formation_loop", "place_shape"):
             setattr(self.app, name, getattr(self.Orch, name).__get__(self.app))
         self.app.formation = FormationRunner(self.app._formation_send, POOL, WALLS)
 
@@ -160,6 +160,49 @@ class MainGlueTest(unittest.TestCase):
         self.assertFalse(self.app.formation.running)
         stops = {t for t, p in self.published[n:] if t.endswith("/state")}
         self.assertEqual(stops, {f"Nemo{r}/state" for r in (1, 3, 4, 5)})
+
+    def test_fixed_shape_sends_the_places_around_the_click(self):
+        problems, targets = self.app.place_shape("triangle", 60.0, (160.0, 170.0), 0.0)
+        self.assertEqual(problems, [])
+        self.assertEqual(sorted(targets), [1, 2, 3, 4, 5])
+        # centered on the click, the template distances, one place per robot
+        self.assertAlmostEqual(sum(p[0] for p in targets.values()) / 5, 160.0, places=6)
+        self.assertAlmostEqual(sum(p[1] for p in targets.values()) / 5, 170.0, places=6)
+        want = sorted(math.dist(a, b) for i, a in enumerate(make_template("triangle", 5, 60.0))
+                      for b in make_template("triangle", 5, 60.0)[i + 1:])
+        got = sorted(math.dist(targets[a], targets[b]) for a in targets for b in targets if a < b)
+        for w, g in zip(want, got):
+            self.assertAlmostEqual(w, g, places=6)
+        # Hungarian: the same as the moving formation's assignment
+        self.assertEqual(targets, shape_targets("triangle", 60.0, (160.0, 170.0), 0.0, scattered()))
+        sent = dict(self.published)
+        for r, (x, y) in targets.items():
+            self.assertEqual(sent[f"Nemo{r}/state"], POSITION)
+            self.assertAlmostEqual(sent[f"Nemo{r}/desired_x_pos"], x, places=1)
+            self.assertEqual(self.app.swarm_states[r].state, ControlState.POSITION)
+            self.assertAlmostEqual(self.app.swarm_states[r].desired_y_pos, y, places=1)
+
+    def test_fixed_shape_only_with_the_detected_robots(self):
+        self.app.swarm_states[4].last_detection = time.time() - 5
+        problems, targets = self.app.place_shape("line", 60.0, (160.0, 170.0), 0.0)
+        self.assertEqual(problems, [])
+        self.assertEqual(sorted(targets), [1, 2, 3, 5])
+        self.assertNotIn("Nemo4/state", dict(self.published))
+
+    def test_fixed_shape_refused_on_the_wall_or_the_edge(self):
+        for center in ((320.0, 60.0), (15.0, 170.0)):
+            problems, targets = self.app.place_shape("triangle", 60.0, center, 0.0)
+            self.assertTrue(problems)
+            self.assertEqual(targets, {})
+        self.assertEqual(self.published, [])
+
+    def test_fixed_shape_ends_a_moving_formation_without_stopping_the_robots(self):
+        self.app.start_formation("triangle", 40.0, (230.0, 170.0))
+        n = len(self.published)
+        problems, _ = self.app.place_shape("triangle", 60.0, (160.0, 170.0), 0.0)
+        self.assertEqual(problems, [])
+        self.assertFalse(self.app.formation.running)
+        self.assertNotIn(STOP, [p for t, p in self.published[n:] if t.endswith("/state")])
 
 
 if __name__ == "__main__":

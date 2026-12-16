@@ -10,6 +10,7 @@ from typing import Dict, Callable, Optional, Tuple
 
 from core.robot import RobotState, ControlState, SAFETY_PARAMS
 from ui.formation_panel import MovingFormationPanel
+from ui.shape_panel import FixedShapePanel
 
 # Typography: one family, three sizes. Values use the platform monospace font so digits stay aligned.
 FONT_TITLE = ("Helvetica", 20, "bold")
@@ -114,6 +115,9 @@ class DashboardUI:
         self.on_formation_stop: Optional[Callable[[], None]] = None
         self.on_formation_lenient: Optional[Callable[[bool], None]] = None
         self.formation_view: Optional[Callable[[], dict]] = None
+        # --- Fixed shape (ui/shape_panel.py): on_shape_place(shape, spacing, center, orientation_deg)
+        # -> (problems, {robot_id: (x, y)}), problems == [] means sent ---
+        self.on_shape_place: Optional[Callable[..., tuple]] = None
         
         self._build_ui()
         self._load_pid_values()
@@ -203,6 +207,11 @@ class DashboardUI:
         self.tab_moving = ttk.Frame(self.notebook)
         self.notebook.add(self.tab_moving, text="Moving Formation")
         self.moving_formation = MovingFormationPanel(self, self.tab_moving)
+
+        # --- TAB 4: Fixed shape (click: the robots go to the shape centered there) ---
+        self.tab_fixed = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_fixed, text="Fixed Shape")
+        self.fixed_shape = FixedShapePanel(self, self.tab_fixed)
 
         self.root.protocol("WM_DELETE_WINDOW", self._handle_close)
 
@@ -1112,6 +1121,7 @@ class DashboardUI:
     def set_formation_area(self, pool, walls, margin: float, params=None):
         """Pool, walls and margin used to check a moving formation (from main.py), and its default speed."""
         self.moving_formation.set_area(pool, walls, margin)
+        self.fixed_shape.set_area(pool, walls, margin)
         if params is not None:
             self.moving_formation.speed_var.set(f"{params.v_max:g}")
 
@@ -1291,6 +1301,10 @@ class DashboardUI:
             self.moving_formation.refresh(now)
         except Exception as e:   # a drawing error must not stop the refresh loop (robot cards, video)
             self.show_status(f"Moving formation display: {e}", "error")
+        try:
+            self.fixed_shape.refresh(now)
+        except Exception as e:
+            self.show_status(f"Fixed shape display: {e}", "error")
 
         r_id = self.selected_robot_id.get()
         if r_id in self.swarm_states:

@@ -135,6 +135,14 @@ def assign(positions: Dict[int, Point], targets: Sequence[Point]) -> Dict[int, i
     return {ids[i]: int(j) for i, j in zip(rows, cols)}
 
 
+def shape_targets(shape: str, spacing: float, center: Point, orientation_deg: float,
+                  positions: Dict[int, Point]) -> Dict[int, Point]:
+    """Fixed shape: the places of the template centered on `center`, one per robot of `positions`,
+    given by the Hungarian assignment. {robot_id: (x, y)}."""
+    places = place_template(make_template(shape, len(positions), spacing), center, orientation_deg)
+    return {r: places[j] for r, j in assign(positions, places).items()}
+
+
 # =====================================================================================
 # Checking the path
 # =====================================================================================

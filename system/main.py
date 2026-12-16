@@ -20,6 +20,7 @@ from ui.dashboard import DashboardUI
 from core.helpers import Helper, HelperProcesses
 from vision.swarm_map import SwarmMap
 from vision.recorder import TrialRecorder, place_in_panel, PANEL_W, PANEL_H
+from core.formation import check_path, make_template, shape_targets
 from core.formation_runner import FormationRunner, POSITION_STALE_S
 
 # Relative paths (config.json, best9.pt, ...) are resolved from this folder, whatever the launch directory
@@ -76,6 +77,7 @@ class SwarmOrchestrator:
             # the real robots, thrusters included, are 53 px wide ("robot_radius" 40 in config.json)
             self.ui.swarm_spacing_var.set("80")
             self.ui.moving_formation.spacing_var.set("80")
+            self.ui.fixed_shape.spacing_var.set("80")
         self.ui.set_helpers([h.name for h in self.helpers.helpers])
         # With the camera, the virtual lidar needs each robot's "Motor 1 up" reference of the session
         self.compass_up: Dict[int, float] = {}
@@ -181,6 +183,7 @@ class SwarmOrchestrator:
         self.ui.on_optimized_shape_request = self._handle_optimized_shape_request
         self.ui.on_formation_start = self.start_formation
         self.ui.on_formation_stop = self.stop_formation
+        self.ui.on_shape_place = self.place_shape
         self.ui.on_formation_lenient = self.formation.set_lenient
         self.ui.formation_view = self.formation.view
         
@@ -519,6 +522,36 @@ class SwarmOrchestrator:
         if problems:
             logger.warning("Formation not started: " + "; ".join(problems))
         return problems
+
+    def place_shape(self, shape: str, spacing: float, center, orientation_deg: float = 0.0):
+        """Fixed shape tab: the detected robots go straight to the places of the shape centered on
+        `center` (Hungarian assignment), in POSITION mode. A moving formation in progress is ended.
+        Returns (problems, {robot_id: (x, y)}); nothing is sent if there is a problem."""
+        detected = {r: p for r, p in self._detected_positions().items() if p is not None}
+        if not detected:
+            return ["no robot detected"], {}
+        try:
+            template = make_template(shape, len(detected), spacing)
+        except ValueError as e:
+            return [str(e)], {}
+        center = (float(center[0]), float(center[1]))
+        f = self.formation
+        problems = list(dict.fromkeys(p.replace(" at the start", "").replace(" at the end", "")
+                                      for p in check_path(template, center, center, orientation_deg,
+                                                          f.pool, f.walls, f.margin)))
+        if problems:
+            return problems, {}
+        if f.running:
+            f.stop("fixed shape placed", keep=list(detected))   # they get new targets just below
+        targets = shape_targets(shape, spacing, center, orientation_deg, detected)
+        logger.info(f"Fixed shape {shape} x{len(targets)} (spacing {spacing:.0f}) at "
+                    f"({center[0]:.0f}, {center[1]:.0f}), facing {orientation_deg:.0f}°:")
+        for r, (x, y) in sorted(targets.items()):
+            logger.info(f" -> Nemo{r} to ({x:.1f}, {y:.1f})")
+            self._formation_send(r, "desired_x_pos", round(x, 1))
+            self._formation_send(r, "desired_y_pos", round(y, 1))
+            self._formation_send(r, "state", float(ControlState.POSITION.value))
+        return [], targets
 
     def stop_formation(self):
         self.formation.stop("stopped from the interface")
